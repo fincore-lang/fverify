@@ -3,12 +3,15 @@ package verify_test with Globals
 import (
 	"std/testing"
 	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fsolve/bv"
 	"github.com/fincore-lang/fverify/verify"
 )
 
 var m ir.Module
 var andSt verify.AndersenState
 var vrSt verify.VRangeState
+var tlaSt verify.TLABFSState
+var bmcCtx bv.BMCCtx
 var jsonBuf [16384]byte
 
 func TestUnifiedVerificationSuiteAndGammaCrownFloatBounds(t *testing.T) {
@@ -123,5 +126,123 @@ func TestLinearLeakRustHornOverlapAndDivZeroCaught(t *testing.T) {
 	}
 	if m.Funcs[fid].IsGPUSafe {
 		t.Error("buggy heap-allocating function must NOT pass GPU gate")
+	}
+}
+
+func TestTLA2BFSStateSpaceModelCheckerAndCounterexampleTrace(t *testing.T) {
+	m.Reset("tla_protocol", ir.LayoutX64())
+	p1 := [1]u32{ir.TyI64}
+
+	// Action 0: inc_clamped(s) = (s < 3) ? s+1 : s
+	incClamp := m.AddFunc("inc_clamped", p1[:], ir.TyI64)
+	b0 := m.AddBlock(incClamp, ir.HintNone)
+	s0 := m.FuncParamVal(incClamp, 0)
+	c1 := m.EmitConstInt(b0, ir.TyI64, 1)
+	c3 := m.EmitConstInt(b0, ir.TyI64, 3)
+	lt3 := m.EmitCmp(b0, ir.CmpSLt, s0, c3)
+	sPlus1 := m.EmitBin(b0, ir.BinAdd, ir.TyI64, s0, c1)
+	nxt0 := m.NewVal(ir.TyI64)
+	m.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: nxt0, TypeID: ir.TyI64, A: lt3, B: sPlus1, C: s0})
+	m.EmitRet(b0, nxt0)
+
+	// Action 1: inc_unbounded(s) = s + 1 (buggy: exceeds max=2!)
+	incBug := m.AddFunc("inc_unbounded", p1[:], ir.TyI64)
+	b1 := m.AddBlock(incBug, ir.HintNone)
+	s1 := m.FuncParamVal(incBug, 0)
+	c1b := m.EmitConstInt(b1, ir.TyI64, 1)
+	nxt1 := m.EmitBin(b1, ir.BinAdd, ir.TyI64, s1, c1b)
+	m.EmitRet(b1, nxt1)
+
+	// Invariant A: s <= 3
+	inv3 := m.AddFunc("inv_le3", p1[:], ir.TyBool)
+	b2 := m.AddBlock(inv3, ir.HintNone)
+	s2 := m.FuncParamVal(inv3, 0)
+	c3i := m.EmitConstInt(b2, ir.TyI64, 3)
+	ok3 := m.EmitCmp(b2, ir.CmpSLe, s2, c3i)
+	m.EmitRet(b2, ok3)
+
+	// Invariant B: s <= 2
+	inv2 := m.AddFunc("inv_le2", p1[:], ir.TyBool)
+	b3 := m.AddBlock(inv2, ir.HintNone)
+	s3 := m.FuncParamVal(inv2, 0)
+	c2i := m.EmitConstInt(b3, ir.TyI64, 2)
+	ok2 := m.EmitCmp(b3, ir.CmpSLe, s3, c2i)
+	m.EmitRet(b3, ok2)
+
+	// 1. Safe protocol: explores all 4 states {0, 1, 2, 3}, invariant s <= 3 holds everywhere!
+	safeActs := [1]u32{incClamp}
+	rSafe := verify.CheckStateMachineBFS(&m, &tlaSt, 0, safeActs[:], inv3, 64)
+	if !rSafe.Safe || rSafe.StatesExplored != 4 {
+		t.Error("TLA BFS expected safe protocol exploring exactly 4 states")
+	}
+
+	// 2. Buggy protocol: finds violation s=3 and exact trace [0, 1, 2, 3]!
+	bugActs := [1]u32{incBug}
+	rBug := verify.CheckStateMachineBFS(&m, &tlaSt, 0, bugActs[:], inv2, 64)
+	if rBug.Safe || !rBug.HasCounterex || rBug.ViolatingState != 3 || rBug.TraceLen != 4 {
+		t.Error("TLA BFS failed to reconstruct 4-step counterexample trace 0->1->2->3")
+	}
+}
+
+func TestSunderRustHornProphecyAndZaniBMCPassAndTrustGate(t *testing.T) {
+	m.Reset("prophecy_and_bmc", ir.LayoutX64())
+
+	// Function 1: Sunder RustHorn prophecy: *b = *b + 5; EndBorrow; assert(*p > oldVal)
+	p1 := [1]u32{ir.TyI64}
+	fid := m.AddFunc("mutate_and_check", p1[:], ir.TyI64)
+	bb := m.AddBlock(fid, ir.HintNone)
+	ptrTy := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	aid := m.AddAllocSite(fid, ir.TyI64, 1)
+	slot := m.NewVal(ptrTy)
+	m.Emit(bb, ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: ir.TyI64, A: aid})
+	m.Emit(bb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: m.FuncParamVal(fid, 0)})
+	oldVal := m.NewVal(ir.TyI64)
+	m.Emit(bb, ir.Inst{Op: ir.OpLoad, Dst: oldVal, TypeID: ir.TyI64, A: slot})
+
+	mutB := m.NewVal(ptrTy)
+	m.Emit(bb, ir.Inst{Op: ir.OpBorrowMut, Dst: mutB, TypeID: ptrTy, A: slot, B: 1})
+	curV := m.NewVal(ir.TyI64)
+	m.Emit(bb, ir.Inst{Op: ir.OpLoad, Dst: curV, TypeID: ir.TyI64, A: mutB})
+	c5 := m.EmitConstInt(bb, ir.TyI64, 5)
+	incV := m.EmitBin(bb, ir.BinAdd, ir.TyI64, curV, c5)
+	m.Emit(bb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: mutB, B: incV})
+	m.Emit(bb, ir.Inst{Op: ir.OpEndBorrow, A: mutB, B: 1})
+
+	newVal := m.NewVal(ir.TyI64)
+	m.Emit(bb, ir.Inst{Op: ir.OpLoad, Dst: newVal, TypeID: ir.TyI64, A: slot})
+	gtOld := m.EmitCmp(bb, ir.CmpSGt, newVal, oldVal)
+	m.Emit(bb, ir.Inst{Op: ir.OpAssert, Aux: ir.AssertUser, A: gtOld})
+	m.EmitRet(bb, newVal)
+
+	// Function 2: Zani BMC bitvector theorem assert((a + b) == (b + a))
+	p2 := [2]u32{ir.TyU8, ir.TyU8}
+	fid2 := m.AddFunc("comm_add", p2[:], ir.TyU8)
+	bb2 := m.AddBlock(fid2, ir.HintNone)
+	pa := m.FuncParamVal(fid2, 0)
+	pb := m.FuncParamVal(fid2, 1)
+	ab := m.EmitBin(bb2, ir.BinAdd, ir.TyU8, pa, pb)
+	ba := m.EmitBin(bb2, ir.BinAdd, ir.TyU8, pb, pa)
+	eq := m.EmitCmp(bb2, ir.CmpEq, ab, ba)
+	m.Emit(bb2, ir.Inst{Op: ir.OpAssert, Aux: ir.AssertUser, A: eq})
+	m.EmitRet(bb2, ab)
+
+	verify.RunAll(&m, &andSt, &vrSt)
+	bmcRes := verify.RunBMCPass(&m, &bmcCtx, 4)
+
+	if m.DischargedAsserts != 2 || bmcRes.ProvenCount != 1 {
+		t.Error("expected BOTH RustHorn prophecy assert and RUP-verified BMC assert discharged")
+	}
+
+	// tRust Domination Gate: baseline == current passes; adding TrustBoundary fails!
+	base := verify.CaptureSnapshot(&m)
+	gOK := verify.CheckDominationGate(base, base)
+	if !gOK.Passed {
+		t.Error("domination gate should pass on equal snapshot")
+	}
+	regressed := base
+	regressed.TrustBoundaries++
+	gFail := verify.CheckDominationGate(base, regressed)
+	if gFail.Passed || !gFail.TrustRegressed {
+		t.Error("domination gate must fail when TrustBoundaries increase")
 	}
 }

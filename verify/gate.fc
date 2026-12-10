@@ -1,0 +1,56 @@
+// tRust-Style CI Domination & Proof Regression Gate (`verify/gate.fc`).
+// Ensures verification coverage never regresses and no unreviewed TrustBoundaries creep in.
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+type AuditSnapshot struct {
+	Errors            u32
+	TotalAsserts      u32
+	DischargedAsserts u32
+	TrustBoundaries   u32
+	GPUEligibleFuncs  u32
+	LineageEntries    u32
+}
+
+type GateResult struct {
+	Passed             bool
+	HasErrors          bool
+	ProofRegressed     bool
+	TrustRegressed     bool
+	GPURegressed       bool
+}
+
+func CaptureSnapshot(m const *ir.Module) AuditSnapshot {
+	return AuditSnapshot{
+		Errors:            m.Strings.ErrorCount(),
+		TotalAsserts:      m.TotalAsserts,
+		DischargedAsserts: m.DischargedAsserts,
+		TrustBoundaries:   m.TrustBoundaries,
+		GPUEligibleFuncs:  m.GPUEligibleFuncs,
+		LineageEntries:    m.LineageCount,
+	}
+}
+
+func CheckDominationGate(baseline AuditSnapshot, current AuditSnapshot) GateResult {
+	r := GateResult{Passed: true}
+	if current.Errors > 0 {
+		r.HasErrors = true
+		r.Passed = false
+	}
+	if current.DischargedAsserts < baseline.DischargedAsserts {
+		r.ProofRegressed = true
+		r.Passed = false
+	}
+	if current.TrustBoundaries > baseline.TrustBoundaries {
+		r.TrustRegressed = true
+		r.Passed = false
+	}
+	if current.GPUEligibleFuncs < baseline.GPUEligibleFuncs {
+		r.GPURegressed = true
+		r.Passed = false
+	}
+	return r
+}

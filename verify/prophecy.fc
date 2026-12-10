@@ -1,0 +1,142 @@
+// Sunder-Style RustHorn `(current, final)` Prophecy Verification (`verify/prophecy.fc`).
+//
+// Models mutable borrows (`OpBorrowMut` -> `Store` -> `OpEndBorrow`) purely
+// functionally as prophecy pairs `(curVal, finalVal = curVal + delta)` without
+// global heap array theories, proving postconditions after `EndBorrow`!
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxProphecies usize = 64
+)
+
+type ProphecyRec struct {
+	TargetPtr u32 // original pointer being mutably borrowed
+	BorrowVal u32 // OpBorrowMut result ValueID
+	CurLoadV  u32 // ValueID loaded before mutation (current value)
+	HasDelta  bool
+	Delta     i64 // finalVal == curVal + Delta
+	Ended     bool
+}
+
+// RunRustHornProphecy analyzes mutable borrow prophecies across every function in `m`
+// and discharges post-mutation `OpAssert` comparisons (e.g. `*p > oldVal` after `*b = *b + k`).
+func RunRustHornProphecy(m *ir.Module) u32 {
+	var discharged u32 = 0
+
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 { continue }
+
+		var props [MaxProphecies]ProphecyRec
+		var pCnt usize = 0
+		// Track last load of each target pointer BEFORE borrow (oldVal) and AFTER EndBorrow (newVal)
+		var lastPreLoadPtr [64]u32
+		var lastPreLoadVal [64]u32
+		var preCnt usize = 0
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+
+				if ins.Op == ir.OpLoad && ins.Dst != 0 && ins.A != 0 {
+					// Record pre-borrow load of target pointer
+					if preCnt < 64 {
+						lastPreLoadPtr[preCnt] = ins.A
+						lastPreLoadVal[preCnt] = ins.Dst
+						preCnt++
+					}
+					// If loading through an active mutable borrow, record its CurLoadV
+					for pi := usize(0); pi < pCnt; pi++ {
+						if !props[pi].Ended && props[pi].BorrowVal == ins.A {
+							props[pi].CurLoadV = ins.Dst
+						}
+					}
+				} else if ins.Op == ir.OpBorrowMut && ins.Dst != 0 && pCnt < MaxProphecies {
+					var curV u32 = 0
+					for k := usize(0); k < preCnt; k++ {
+						if lastPreLoadPtr[k] == ins.A { curV = lastPreLoadVal[k] }
+					}
+					props[pCnt] = ProphecyRec{
+						TargetPtr: ins.A,
+						BorrowVal: ins.Dst,
+						CurLoadV:  curV,
+					}
+					pCnt++
+				} else if ins.Op == ir.OpStore && ins.A != 0 && ins.B != 0 {
+					// Check if storing `curLoad + constK` or `curLoad - constK` through active BorrowMut!
+					for pi := usize(0); pi < pCnt; pi++ {
+						if !props[pi].Ended && props[pi].BorrowVal == ins.A {
+							if ins.B < m.ValCount && m.ValDefInst[ins.B] > 0 {
+								def := m.Insts[m.ValDefInst[ins.B]-1]
+								if def.Op == ir.OpBinary && (def.Aux == ir.BinAdd || def.Aux == ir.BinSub) {
+									if def.A == props[pi].CurLoadV && def.B < m.ValCount && m.ValDefInst[def.B] > 0 {
+										cDef := m.Insts[m.ValDefInst[def.B]-1]
+										if cDef.Op == ir.OpConstInt && cDef.A < m.ConstCount {
+											d := m.Consts[cDef.A]
+											if def.Aux == ir.BinSub { d = -d }
+											props[pi].Delta += d
+											props[pi].HasDelta = true
+										}
+									}
+								}
+							}
+						}
+					}
+				} else if ins.Op == ir.OpEndBorrow {
+					for pi := usize(0); pi < pCnt; pi++ {
+						if !props[pi].Ended && props[pi].BorrowVal == ins.A {
+							props[pi].Ended = true
+							m.AddProofFlags(fi, idx, ir.PassLinear, ir.PFDischarged)
+						}
+					}
+				} else if ins.Op == ir.OpAssert && (ins.ProofFlags&ir.PFDischarged) == 0 && ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+					// Check if Assert compares post-EndBorrow load of TargetPtr against pre-borrow load!
+					cmp := m.Insts[m.ValDefInst[ins.A]-1]
+					if cmp.Op != ir.OpCmp { continue }
+					// Inspect load behind cmp.A
+					if cmp.A < m.ValCount && m.ValDefInst[cmp.A] > 0 {
+						ldA := m.Insts[m.ValDefInst[cmp.A]-1]
+						if ldA.Op == ir.OpLoad {
+							for pi := usize(0); pi < pCnt; pi++ {
+								pr := props[pi]
+								if pr.Ended && pr.HasDelta && pr.TargetPtr == ldA.A {
+									// Compare against pre-borrow load (cmp.B == preLoadVal for TargetPtr)
+									matchesOld := (cmp.B == pr.CurLoadV)
+									if !matchesOld {
+										for k := usize(0); k < preCnt; k++ {
+											if lastPreLoadPtr[k] == pr.TargetPtr && lastPreLoadVal[k] == cmp.B {
+												matchesOld = true
+												break
+											}
+										}
+									}
+									if matchesOld {
+										proven := false
+										if (cmp.Aux == ir.CmpSGt || cmp.Aux == ir.CmpUGt) && pr.Delta > 0 { proven = true }
+										if (cmp.Aux == ir.CmpSGe || cmp.Aux == ir.CmpUGe) && pr.Delta >= 0 { proven = true }
+										if (cmp.Aux == ir.CmpSLt || cmp.Aux == ir.CmpULt) && pr.Delta < 0 { proven = true }
+										if (cmp.Aux == ir.CmpSLe || cmp.Aux == ir.CmpULe) && pr.Delta <= 0 { proven = true }
+										if cmp.Aux == ir.CmpNe && pr.Delta != 0 { proven = true }
+										if proven {
+											m.DischargedAsserts++
+											discharged++
+											m.AddProofFlags(fi, idx, ir.PassLinear, ir.PFDischarged|ir.PFNoPanic)
+											break
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return discharged
+}

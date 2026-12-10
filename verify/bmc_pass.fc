@@ -1,0 +1,97 @@
+// Zani/Certus Bitvector BMC Verification Pass for fMIR (`verify/bmc_pass.fc`).
+//
+// Discharges undischarged bitvector `OpAssert` obligations via `fsolve/bv` BMC
+// with independent Lean5-style RUP UNSAT proof checking, OR reports concrete
+// counterexample values (`[FMIR-E012]`) when an assertion is falsifiable!
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fsolve/bv"
+)
+
+type BMCPassResult struct {
+	ProvenCount      u32
+	CounterexCount   u32
+	LastCounterA     u64
+	LastCounterB     u64
+}
+
+func buildBVExpr(m const *ir.Module, bmc *bv.BMCCtx, valID u32, p0 u32, p1 u32, bv0 bv.BV, bv1 bv.BV, width u32, depth u32) (bv.BV, bool) decreases(depth) {
+	if depth == 0 || valID == 0 || valID >= m.ValCount {
+		return bv.BV{}, false
+	}
+	if valID == p0 { return bv0, true }
+	if valID == p1 { return bv1, true }
+	if m.ValDefInst[valID] == 0 { return bv.BV{}, false }
+	ins := m.Insts[m.ValDefInst[valID]-1]
+	if ins.Op == ir.OpConstInt && ins.A < m.ConstCount {
+		return bmc.Const(width, u64(m.Consts[ins.A])), true
+	}
+	if ins.Op == ir.OpCopy {
+		return buildBVExpr(m, bmc, ins.A, p0, p1, bv0, bv1, width, depth-1)
+	}
+	if ins.Op == ir.OpBinary {
+		la, okA := buildBVExpr(m, bmc, ins.A, p0, p1, bv0, bv1, width, depth-1)
+		lb, okB := buildBVExpr(m, bmc, ins.B, p0, p1, bv0, bv1, width, depth-1)
+		if !okA || !okB { return bv.BV{}, false }
+		if ins.Aux == ir.BinAdd { return bmc.Add(la, lb), true }
+		if ins.Aux == ir.BinSub { return bmc.Sub(la, lb), true }
+		if ins.Aux == ir.BinXor { return bmc.BitXor(la, lb), true }
+		if ins.Aux == ir.BinAnd { return bmc.BitAnd(la, lb), true }
+	}
+	return bv.BV{}, false
+}
+
+// RunBMCPass invokes bit-blasted SAT BMC with RUP verification on undischarged
+// `OpAssert` instructions over 2-parameter bitvector functions.
+func RunBMCPass(m *ir.Module, bmc *bv.BMCCtx, width u32) BMCPassResult {
+	res := BMCPassResult{}
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 || fn.ParamCount == 0 || fn.ParamCount > 2 {
+			continue
+		}
+		p0 := m.ParamVals[fn.ParamStart]
+		var p1 u32 = 0
+		if fn.ParamCount >= 2 { p1 = m.ParamVals[fn.ParamStart+1] }
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op != ir.OpAssert || (ins.ProofFlags&ir.PFDischarged) != 0 {
+					continue
+				}
+				if ins.A == 0 || ins.A >= m.ValCount || m.ValDefInst[ins.A] == 0 { continue }
+				cmp := m.Insts[m.ValDefInst[ins.A]-1]
+				if cmp.Op != ir.OpCmp { continue }
+				if cmp.Aux != ir.CmpEq && cmp.Aux != ir.CmpUGe { continue }
+
+				bmc.Reset()
+				bv0 := bmc.NewVar(width)
+				bv1 := bmc.NewVar(width)
+				la, okA := buildBVExpr(m, bmc, cmp.A, p0, p1, bv0, bv1, width, 6)
+				lb, okB := buildBVExpr(m, bmc, cmp.B, p0, p1, bv0, bv1, width, 6)
+				if !okA || !okB { continue }
+
+				var propVar u32 = 0
+				if cmp.Aux == ir.CmpEq { propVar = bmc.Eq(la, lb) } else { propVar = bmc.UGe(la, lb) }
+				r := bmc.CheckProperty(propVar, bv0, bv1, 20000)
+				if r.Proven && r.ProofVerified {
+					m.DischargedAsserts++
+					res.ProvenCount++
+					m.AddProofFlags(fi, idx, ir.PassVRange, ir.PFDischarged|ir.PFNoPanic)
+				} else if r.HasCounterex {
+					res.CounterexCount++
+					res.LastCounterA = r.CounterA
+					res.LastCounterB = r.CounterB
+					m.VRangeBugs++
+					m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E012] BMC counterexample found violating assertion")
+				}
+			}
+		}
+	}
+	return res
+}

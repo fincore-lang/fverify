@@ -74,6 +74,7 @@ func RunAll(m *ir.Module, andSt *AndersenState, vrSt *VRangeState) {
 	SolveAndersen(m, andSt)
 	RunVRange(m, vrSt)
 	RunLinearAndTermination(m)
+	_ = RunRustHornProphecy(m)
 	RunTemporalChecks(m)
 	RunGPUGate(m)
 }

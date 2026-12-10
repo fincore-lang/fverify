@@ -1,0 +1,127 @@
+// TLA2-Style Finite State-Space BFS Model Checker over fMIR EvalVM (`verify/tla_bfs.fc`).
+//
+// Executes fMIR action transition functions over `eval.VM`, tracks all reachable
+// states via 64-bit fingerprint deduplication, verifies a safety `Invariant`
+// predicate across every reachable state, and reconstructs an exact concrete
+// step-by-step counterexample trace if any state violates the invariant!
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+)
+
+const (
+	TLAMaxStates usize = 1024
+	TLAHashSize  usize = 2048
+	TLAMaxTrace  usize = 64
+)
+
+type TLAModelResult struct {
+	Safe            bool
+	StatesExplored  u32
+	TransitionsRun  u32
+	HasCounterex    bool
+	ViolatingState  i64
+	TraceLen        usize
+	TraceStates     [TLAMaxTrace]i64
+	TraceActions    [TLAMaxTrace]u32 // action index leading into TraceStates[i]
+}
+
+type TLABFSState struct {
+	QueueState  [TLAMaxStates]i64
+	ParentIdx   [TLAMaxStates]i32
+	ActionTaken [TLAMaxStates]u32
+	VisitedUsed [TLAHashSize]bool
+	VisitedVal  [TLAHashSize]i64
+	VM          eval.VM
+}
+
+func (st *TLABFSState) reset() {
+	for i := usize(0); i < TLAHashSize; i++ {
+		st.VisitedUsed[i] = false
+		st.VisitedVal[i] = 0
+	}
+}
+
+func (st *TLABFSState) markVisited(val i64) bool {
+	h := usize(ir.HashMix64(14695981039346656037, u64(val))) & (TLAHashSize - 1)
+	for step := usize(0); step < TLAHashSize; step++ {
+		slot := (h + step) & (TLAHashSize - 1)
+		if !st.VisitedUsed[slot] {
+			st.VisitedUsed[slot] = true
+			st.VisitedVal[slot] = val
+			return true // newly discovered!
+		}
+		if st.VisitedVal[slot] == val {
+			return false // already visited
+		}
+	}
+	return false
+}
+
+// CheckStateMachineBFS explores the reachable state graph starting from `initState`
+// using `actionFuncs` (each fMIR func(s: i64) -> i64) and checks `invFunc(s: i64) -> bool`
+// on EVERY reachable state.
+func CheckStateMachineBFS(m const *ir.Module, st *TLABFSState, initState i64, actionFuncs const []u32, invFunc u32, maxStates u32) TLAModelResult {
+	st.reset()
+	res := TLAModelResult{Safe: true}
+	if usize(maxStates) > TLAMaxStates { maxStates = u32(TLAMaxStates) }
+
+	var qHead usize = 0
+	var qTail usize = 0
+	_ = st.markVisited(initState)
+	st.QueueState[0] = initState
+	st.ParentIdx[0] = -1
+	st.ActionTaken[0] = 0
+	qTail = 1
+
+	for step := u32(0); step < maxStates && qHead < qTail; step++ {
+		curIdx := qHead
+		curState := st.QueueState[curIdx]
+		qHead++
+		res.StatesExplored++
+
+		// 1. Check safety Invariant on `curState` using EvalVM!
+		invArgs := [1]i64{curState}
+		invRes := st.VM.Run(m, invFunc, invArgs[:], 2000)
+		if !invRes.OK || invRes.IntVal == 0 {
+			res.Safe = false
+			res.HasCounterex = true
+			res.ViolatingState = curState
+			// Reconstruct concrete counterexample trace from root to curIdx
+			var revStates [TLAMaxTrace]i64
+			var revActs [TLAMaxTrace]u32
+			var n usize = 0
+			walk := i32(curIdx)
+			for wstep := usize(0); wstep < TLAMaxTrace && walk >= 0; wstep++ {
+				revStates[n] = st.QueueState[usize(walk)]
+				revActs[n] = st.ActionTaken[usize(walk)]
+				n++
+				walk = st.ParentIdx[usize(walk)]
+			}
+			res.TraceLen = n
+			for k := usize(0); k < n; k++ {
+				res.TraceStates[k] = revStates[n-1-k]
+				res.TraceActions[k] = revActs[n-1-k]
+			}
+			return res
+		}
+
+		// 2. Apply every TLA+ Action transition from `curState`
+		for ai := usize(0); ai < len(actionFuncs); ai++ {
+			actArgs := [1]i64{curState}
+			actRes := st.VM.Run(m, actionFuncs[ai], actArgs[:], 2000)
+			res.TransitionsRun++
+			if !actRes.OK { continue }
+			nxt := actRes.IntVal
+			if st.markVisited(nxt) && qTail < usize(maxStates) {
+				st.QueueState[qTail] = nxt
+				st.ParentIdx[qTail] = i32(curIdx)
+				st.ActionTaken[qTail] = u32(ai)
+				qTail++
+			}
+		}
+	}
+	return res
+}
