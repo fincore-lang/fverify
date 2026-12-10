@@ -1,0 +1,249 @@
+// CHC / Flix-Lattice Relational Value-Range & gamma-CROWN Float Bound Verifier (`verify/vrange.fc`).
+// Powered directly by `github.com/fincore-lang/fsolve/chc` and `github.com/fincore-lang/fsolve/crown`.
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fsolve/chc"
+	"github.com/fincore-lang/fsolve/crown"
+)
+
+const (
+	VRMaxVals usize = chc.MaxKeys
+)
+
+type VRangeState struct {
+	Lat     chc.Lattice
+	HasFlt  [VRMaxVals]bool
+	FBound  [VRMaxVals]crown.Interval
+	CmpOp   [VRMaxVals]u8
+	CmpA    [VRMaxVals]u32
+	CmpB    [VRMaxVals]u32
+	ValBase u32
+}
+
+func (vr const *VRangeState) keyOf(v u32) (usize, bool) {
+	if v == 0 || v < vr.ValBase { return 0, false }
+	k := usize(v - vr.ValBase)
+	if k >= VRMaxVals { return 0, false }
+	return k, true
+}
+
+func (vr *VRangeState) resetForFunc(valBase u32) {
+	vr.ValBase = valBase
+	vr.Lat.Reset(valBase)
+	for i := usize(0); i < VRMaxVals; i++ {
+		vr.HasFlt[i] = false
+		vr.FBound[i] = crown.Interval{Lo: -1.0e300, Hi: 1.0e300, Finite: false}
+		vr.CmpOp[i] = 0
+		vr.CmpA[i] = 0
+		vr.CmpB[i] = 0
+	}
+}
+
+func (vr *VRangeState) meetFlt(v u32, iv crown.Interval) {
+	k, ok := vr.keyOf(v)
+	if !ok { return }
+	if !vr.HasFlt[k] {
+		vr.HasFlt[k] = true
+		vr.FBound[k] = iv
+		return
+	}
+	vr.FBound[k] = crown.Meet(vr.FBound[k], iv)
+}
+
+func (vr *VRangeState) applyCondTrue(condVal u32) {
+	k, ok := vr.keyOf(condVal)
+	if !ok || vr.CmpOp[k] == 0 { return }
+	op := vr.CmpOp[k]
+	a := vr.CmpA[k]
+	b := vr.CmpB[k]
+	if op == ir.CmpSLt || op == ir.CmpULt { vr.Lat.AddRel(chc.RelLT, a, b) }
+	if op == ir.CmpSLe || op == ir.CmpULe { vr.Lat.AddRel(chc.RelLE, a, b) }
+	if op == ir.CmpSGt || op == ir.CmpUGt { vr.Lat.AddRel(chc.RelLT, b, a) }
+	if op == ir.CmpSGe || op == ir.CmpUGe { vr.Lat.AddRel(chc.RelLE, b, a) }
+	if op == ir.CmpEq { vr.Lat.AddRel(chc.RelEQ, a, b); vr.Lat.AddRel(chc.RelEQ, b, a) }
+
+	kb, okb := vr.keyOf(b)
+	if okb && vr.HasFlt[kb] {
+		if op == ir.CmpFGe || op == ir.CmpFGt {
+			vr.meetFlt(a, crown.Interval{Lo: vr.FBound[kb].Lo, Hi: 1.0e300, Finite: vr.FBound[kb].Finite})
+		}
+		if op == ir.CmpFLe || op == ir.CmpFLt {
+			vr.meetFlt(a, crown.Interval{Lo: -1.0e300, Hi: vr.FBound[kb].Hi, Finite: vr.FBound[kb].Finite})
+		}
+	}
+	vr.Lat.Close()
+}
+
+func (vr const *VRangeState) proveCondTrue(condVal u32) (bool, bool) {
+	k, ok := vr.keyOf(condVal)
+	if !ok { return false, false }
+	lo, hi, hasI := vr.Lat.GetInt(condVal)
+	if hasI {
+		if lo > 0 { return true, false }
+		if lo == 0 && hi == 0 { return false, true }
+	}
+	op := vr.CmpOp[k]
+	if op == 0 { return false, false }
+	a := vr.CmpA[k]
+	b := vr.CmpB[k]
+
+	if op == ir.CmpSLt || op == ir.CmpULt { return vr.Lat.ProveLT(a, b) }
+	if op == ir.CmpSLe || op == ir.CmpULe { return vr.Lat.ProveLE(a, b) }
+	if op == ir.CmpSGt || op == ir.CmpUGt { return vr.Lat.ProveLT(b, a) }
+	if op == ir.CmpSGe || op == ir.CmpUGe { return vr.Lat.ProveLE(b, a) }
+	if op == ir.CmpNe { return vr.Lat.ProveNE(a, b) }
+	if op == ir.CmpEq && vr.Lat.HasRel(chc.RelEQ, a, b) { return true, false }
+
+	ka, oka := vr.keyOf(a)
+	kb, okb := vr.keyOf(b)
+	if oka && okb && vr.HasFlt[ka] && vr.HasFlt[kb] {
+		if op == ir.CmpFGe { return crown.ProveGE(vr.FBound[ka], vr.FBound[kb]) }
+		if op == ir.CmpFLe { return crown.ProveLE(vr.FBound[ka], vr.FBound[kb]) }
+		if op == ir.CmpFLt { return crown.ProveLT(vr.FBound[ka], vr.FBound[kb]) }
+		if op == ir.CmpFGt { return crown.ProveGT(vr.FBound[ka], vr.FBound[kb]) }
+	}
+	return false, false
+}
+
+// RunVRange executes CHC relational integer + gamma-CROWN float bound verification.
+func RunVRange(m *ir.Module, vr *VRangeState) {
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 { continue }
+
+		var minV u32 = m.ValCount
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			if pv > 0 && pv < minV { minV = pv }
+		}
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Dst > 0 && ins.Dst < minV { minV = ins.Dst }
+			}
+		}
+		if minV >= m.ValCount { minV = 1 }
+		vr.resetForFunc(minV)
+
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			pt := m.ParamTypes[fn.ParamStart+pi]
+			if m.Types.IsInt(pt) && !m.Types.IsSigned(pt) {
+				vr.Lat.MeetInt(pv, 0, chc.InfMax)
+			}
+		}
+
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				op := ins.Op
+
+				if op == ir.OpConstInt && ins.A < m.ConstCount {
+					c := m.Consts[ins.A]
+					vr.Lat.MeetInt(ins.Dst, c, c)
+				} else if op == ir.OpConstFloat && ins.A < m.FloatCount {
+					iv := crown.Const(m.FloatConsts[ins.A])
+					vr.meetFlt(ins.Dst, iv)
+					if iv.Finite {
+						m.AddProofFlags(fi, idx, ir.PassVRange, ir.PFFiniteFloat)
+						m.RecordFloatBound(ins.Dst, iv.Lo, iv.Hi, true)
+					}
+				} else if op == ir.OpCopy && ins.Dst != 0 && ins.A != 0 {
+					lo, hi, okI := vr.Lat.GetInt(ins.A)
+					if okI { vr.Lat.MeetInt(ins.Dst, lo, hi) }
+					ka, oka := vr.keyOf(ins.A)
+					if oka && vr.HasFlt[ka] { vr.meetFlt(ins.Dst, vr.FBound[ka]) }
+					vr.Lat.AddRel(chc.RelEQ, ins.Dst, ins.A)
+				} else if op == ir.OpBinary {
+					la, ha, okIa := vr.Lat.GetInt(ins.A)
+					lb, hb, okIb := vr.Lat.GetInt(ins.B)
+					ka, oka := vr.keyOf(ins.A)
+					kb, okb := vr.keyOf(ins.B)
+
+					if ins.Aux == ir.BinAdd && okIa && okIb {
+						vr.Lat.MeetInt(ins.Dst, la+lb, ha+hb)
+					} else if ins.Aux == ir.BinSub && okIa && okIb {
+						vr.Lat.MeetInt(ins.Dst, la-hb, ha-lb)
+					} else if ins.Aux == ir.BinSDiv || ins.Aux == ir.BinUDiv || ins.Aux == ir.BinSRem || ins.Aux == ir.BinURem {
+						if okIb {
+							if lb > 0 || hb < 0 {
+								m.AddProofFlags(fi, idx, ir.PassVRange, ir.PFDivNonZero|ir.PFNoPanic)
+							} else if lb == 0 && hb == 0 {
+								m.VRangeBugs++
+								m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E008] guaranteed division by zero")
+							}
+						}
+					} else if ins.Aux == ir.BinShl || ins.Aux == ir.BinLShr || ins.Aux == ir.BinAShr {
+						if okIb {
+							if lb >= 0 && hb < 64 {
+								m.AddProofFlags(fi, idx, ir.PassVRange, ir.PFShiftInRange|ir.PFNoPanic)
+							} else if hb < 0 {
+								m.VRangeBugs++
+								m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E010] guaranteed negative shift amount")
+							}
+						}
+					} else if oka && okb && vr.HasFlt[ka] && vr.HasFlt[kb] {
+						var res crown.Interval
+						isMono := false
+						handled := true
+						if ins.Aux == ir.BinFAdd { res = crown.Add(vr.FBound[ka], vr.FBound[kb]) } else if ins.Aux == ir.BinFSub { res = crown.Sub(vr.FBound[ka], vr.FBound[kb]) } else if ins.Aux == ir.BinFMul { res = crown.Mul(vr.FBound[ka], vr.FBound[kb]) } else if ins.Aux == ir.BinFMax { res = crown.Max(vr.FBound[ka], vr.FBound[kb]); isMono = true } else if ins.Aux == ir.BinFMin { res = crown.Min(vr.FBound[ka], vr.FBound[kb]); isMono = true } else { handled = false }
+						if handled {
+							vr.meetFlt(ins.Dst, res)
+							if res.Finite {
+								var pf u32 = ir.PFFiniteFloat | ir.PFNoPanic
+								if isMono { pf |= ir.PFMonotonic }
+								m.AddProofFlags(fi, idx, ir.PassVRange, pf)
+								m.RecordFloatBound(ins.Dst, res.Lo, res.Hi, true)
+								m.FloatBoundsProven++
+							}
+						}
+					}
+				} else if op == ir.OpCmp && ins.Dst != 0 {
+					kd, okd := vr.keyOf(ins.Dst)
+					if okd {
+						vr.CmpOp[kd] = ins.Aux
+						vr.CmpA[kd] = ins.A
+						vr.CmpB[kd] = ins.B
+					}
+				} else if op == ir.OpAssume && ins.A != 0 {
+					vr.applyCondTrue(ins.A)
+				} else if op == ir.OpAssert && ins.A != 0 {
+					m.TotalAsserts++
+					pt, pf := vr.proveCondTrue(ins.A)
+					if pt {
+						m.DischargedAsserts++
+						var extra u32 = ir.PFDischarged | ir.PFNoPanic
+						if ins.Aux == ir.AssertBounds { extra |= ir.PFInBounds; m.VRangeBCE++ } else if ins.Aux == ir.AssertDivZero { extra |= ir.PFDivNonZero } else if ins.Aux == ir.AssertFloatBound { extra |= ir.PFFiniteFloat }
+						m.AddProofFlags(fi, idx, ir.PassVRange, extra)
+					} else if pf {
+						m.VRangeBugs++
+						m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E002] assertion statically proven FALSE")
+					}
+				} else if op == ir.OpIndexAddr && ins.B != 0 {
+					loB, hiB, okB := vr.Lat.GetInt(ins.B)
+					if okB && loB >= 0 {
+						baseTy := m.ValType[ins.A]
+						if m.Types.IsPtr(baseTy) {
+							elemTy := m.Types.Types[baseTy].A
+							if m.Types.IsValid(elemTy) && m.Types.Types[elemTy].Kind == ir.TKArray {
+								arrLen := i64(m.Types.Types[elemTy].B)
+								if hiB < arrLen {
+									m.VRangeBCE++
+									m.AddProofFlags(fi, idx, ir.PassVRange, ir.PFInBounds|ir.PFNoPanic)
+								} else if loB >= arrLen {
+									m.VRangeBugs++
+									m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E002] guaranteed out-of-bounds array index")
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
