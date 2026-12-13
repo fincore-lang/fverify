@@ -118,8 +118,11 @@ type SummaryState struct {
 
 	// Optional caller-provided indirect/interface call targets (e.g. from Go type/RTA info)
 	IndirectHints   [MaxIndirectHint]IndirectTarget
+	IndirectNext    [MaxIndirectHint]i32
+	IndirectHead    [ir.MaxInsts]i32
 	IndirectCount   u32
 	IndirectKnown   [ir.MaxInsts]bool // true if InstIdx has complete target list in IndirectHints
+	SiteAtInst      [ir.MaxInsts]i32  // InstIdx -> index in Sites (-1 if none)
 
 	// CSR Call Graph & Iterative Tarjan SCC work arrays
 	EdgeHead        [ir.MaxFuncs]i32
@@ -170,29 +173,36 @@ func (st *SummaryState) Reset(m const *ir.Module) {
 	for v := u32(0); v < m.ValCount && usize(v) < ir.MaxVals; v++ {
 		st.ValToLocal[v] = -1
 	}
+	for i := u32(0); i < m.InstCount && usize(i) < ir.MaxInsts; i++ {
+		st.SiteAtInst[i] = -1
+	}
 }
 
 func (st *SummaryState) ClearIndirectHints(m const *ir.Module) {
 	st.IndirectCount = 0
 	for i := u32(0); i < m.InstCount && usize(i) < ir.MaxInsts; i++ {
 		st.IndirectKnown[i] = false
+		st.IndirectHead[i] = -1
 	}
 }
 
 func (st *SummaryState) AddIndirectTarget(callerFi u32, instIdx u32, calleeFi u32) {
-	for hi := u32(0); hi < st.IndirectCount && usize(hi) < MaxIndirectHint; hi++ {
-		h := st.IndirectHints[hi]
-		if h.InstIdx == instIdx && h.CalleeFi == calleeFi {
+	if usize(instIdx) >= ir.MaxInsts {
+		return
+	}
+	for hi := st.IndirectHead[instIdx]; hi >= 0; hi = st.IndirectNext[usize(hi)] {
+		if st.IndirectHints[usize(hi)].CalleeFi == calleeFi {
 			return
 		}
 	}
 	if usize(st.IndirectCount) < MaxIndirectHint {
-		st.IndirectHints[st.IndirectCount] = IndirectTarget{CallerFi: callerFi, InstIdx: instIdx, CalleeFi: calleeFi}
+		hi := st.IndirectCount
+		st.IndirectHints[hi] = IndirectTarget{CallerFi: callerFi, InstIdx: instIdx, CalleeFi: calleeFi}
+		st.IndirectNext[hi] = st.IndirectHead[instIdx]
+		st.IndirectHead[instIdx] = i32(hi)
 		st.IndirectCount++
-		if usize(instIdx) < ir.MaxInsts {
-			st.IndirectKnown[instIdx] = true
-		}
-	} else if usize(instIdx) < ir.MaxInsts {
+		st.IndirectKnown[instIdx] = true
+	} else {
 		// Sound overflow fallback: incomplete hint list must stay conservative!
 		st.IndirectKnown[instIdx] = false
 	}
@@ -482,6 +492,9 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 						if op == ir.OpAlloca || op == ir.OpAllocLinear { aid = ins.A } else { aid = ins.C }
 						st.Sites[sIdx] = SiteSummary{FuncID: fi, InstIdx: idx, AllocID: aid}
 						st.LocalSiteIdx[oid] = i32(sIdx)
+						if usize(idx) < ir.MaxInsts {
+							st.SiteAtInst[idx] = i32(sIdx)
+						}
 					} else {
 						st.SiteOverflow = true
 					}
@@ -903,9 +916,9 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					tCnt := usize(0)
 					unknownTarget := false
 					if usize(idx) < ir.MaxInsts && st.IndirectKnown[idx] {
-						for hi := u32(0); hi < st.IndirectCount && usize(hi) < MaxIndirectHint; hi++ {
-							h := st.IndirectHints[hi]
-							if h.InstIdx == idx && h.CalleeFi < m.FuncCount {
+						for hi := st.IndirectHead[idx]; hi >= 0; hi = st.IndirectNext[usize(hi)] {
+							h := st.IndirectHints[usize(hi)]
+							if h.CalleeFi < m.FuncCount {
 								if tCnt < 32 {
 									targets[tCnt] = h.CalleeFi
 									tCnt++
