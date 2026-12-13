@@ -178,12 +178,21 @@ func (st *SummaryState) ClearIndirectHints(m const *ir.Module) {
 }
 
 func (st *SummaryState) AddIndirectTarget(callerFi u32, instIdx u32, calleeFi u32) {
+	for hi := u32(0); hi < st.IndirectCount && usize(hi) < MaxIndirectHint; hi++ {
+		h := st.IndirectHints[hi]
+		if h.InstIdx == instIdx && h.CalleeFi == calleeFi {
+			return
+		}
+	}
 	if usize(st.IndirectCount) < MaxIndirectHint {
 		st.IndirectHints[st.IndirectCount] = IndirectTarget{CallerFi: callerFi, InstIdx: instIdx, CalleeFi: calleeFi}
 		st.IndirectCount++
-	}
-	if usize(instIdx) < ir.MaxInsts {
-		st.IndirectKnown[instIdx] = true
+		if usize(instIdx) < ir.MaxInsts {
+			st.IndirectKnown[instIdx] = true
+		}
+	} else if usize(instIdx) < ir.MaxInsts {
+		// Sound overflow fallback: incomplete hint list must stay conservative!
+		st.IndirectKnown[instIdx] = false
 	}
 }
 
@@ -231,9 +240,12 @@ func buildCallGraphAndSCC(m const *ir.Module, st *SummaryState) {
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
 				if ins.Op == ir.OpCall && ins.A < nF {
-					st.addEdge(fi, ins.A)
+					if !(usize(idx) < ir.MaxInsts && st.IndirectKnown[idx]) {
+						st.addEdge(fi, ins.A)
+					}
 				}
 			}
 		}
@@ -740,25 +752,28 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					var targets [32]u32
 					tCnt := usize(0)
 					unknownTarget := false
-					if op == ir.OpCall {
+					if usize(idx) < ir.MaxInsts && st.IndirectKnown[idx] {
+						for hi := u32(0); hi < st.IndirectCount && usize(hi) < MaxIndirectHint; hi++ {
+							h := st.IndirectHints[hi]
+							if h.InstIdx == idx && h.CalleeFi < m.FuncCount {
+								if tCnt < 32 {
+									targets[tCnt] = h.CalleeFi
+									tCnt++
+								} else {
+									unknownTarget = true
+									break
+								}
+							}
+						}
+						if tCnt == 0 { unknownTarget = true }
+					} else if op == ir.OpCall {
 						if ins.A < m.FuncCount {
 							targets[0] = ins.A; tCnt = 1
 						} else {
 							unknownTarget = true
 						}
 					} else {
-						if usize(idx) < ir.MaxInsts && st.IndirectKnown[idx] {
-							for hi := u32(0); hi < st.IndirectCount && usize(hi) < MaxIndirectHint; hi++ {
-								h := st.IndirectHints[hi]
-								if h.InstIdx == idx && h.CalleeFi < m.FuncCount && tCnt < 32 {
-									targets[tCnt] = h.CalleeFi
-									tCnt++
-								}
-							}
-							if tCnt == 0 { unknownTarget = true }
-						} else {
-							unknownTarget = true
-						}
+						unknownTarget = true
 					}
 
 					db, okD := valBase(ins.Dst)

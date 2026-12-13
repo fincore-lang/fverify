@@ -531,3 +531,65 @@ func TestCompositionalSummaryScale2048(t *testing.T) {
 func TestCompositionalSummaryScale3072(t *testing.T) {
 	runSiteScaleBenchmark(t, 768, 4) // 3072 sites (> 2048)
 }
+
+func TestCompositionalSummaryDispatchSiteHints(t *testing.T) {
+	// OpCall to a polymorphic dispatcher that calls BOTH safeWrite and retainWrite:
+	// per-call-site AddIndirectTarget hints must separate a safe caller from a retaining caller!
+	m.Reset("dispatch_hints", ir.LayoutX64())
+	gKeep := m.AddGlobal("g_keep", ir.TyRawPtr, ir.AddrGeneric, true, false)
+
+	p2 := [2]u32{ir.TyRawPtr, ir.TyRawPtr}
+	fSafe := m.AddFunc("safeWrite", p2[:], ir.TyVoid)
+	bSafe := m.AddBlock(fSafe, ir.HintNone)
+	ld := m.NewVal(ir.TyI64)
+	m.Emit(bSafe, ir.Inst{Op: ir.OpLoad, Dst: ld, TypeID: ir.TyI64, A: m.ParamVals[m.Funcs[fSafe].ParamStart+1]})
+	m.Emit(bSafe, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	fRetain := m.AddFunc("retainWrite", p2[:], ir.TyVoid)
+	bRet := m.AddBlock(fRetain, ir.HintNone)
+	ga := m.NewVal(ir.TyRawPtr)
+	m.Emit(bRet, ir.Inst{Op: ir.OpAddrGlobal, Dst: ga, TypeID: ir.TyRawPtr, A: gKeep})
+	m.Emit(bRet, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: ga, B: m.ParamVals[m.Funcs[fRetain].ParamStart+1]})
+	m.Emit(bRet, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	// Polymorphic dispatcher calls both safeWrite and retainWrite
+	fDisp := m.AddFunc("ifaceDisp", p2[:], ir.TyVoid)
+	bDisp := m.AddBlock(fDisp, ir.HintNone)
+	a1 := m.ArgCount; m.AddArg(m.ParamVals[m.Funcs[fDisp].ParamStart]); m.AddArg(m.ParamVals[m.Funcs[fDisp].ParamStart+1])
+	m.Emit(bDisp, ir.Inst{Op: ir.OpCall, TypeID: ir.TyVoid, A: fSafe, B: a1, C: 2})
+	a2 := m.ArgCount; m.AddArg(m.ParamVals[m.Funcs[fDisp].ParamStart]); m.AddArg(m.ParamVals[m.Funcs[fDisp].ParamStart+1])
+	m.Emit(bDisp, ir.Inst{Op: ir.OpCall, TypeID: ir.TyVoid, A: fRetain, B: a2, C: 2})
+	m.Emit(bDisp, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	p1 := [1]u32{ir.TyRawPtr}
+	fCaller := m.AddFunc("caller", p1[:], ir.TyVoid)
+	bCall := m.AddBlock(fCaller, ir.HintNone)
+	c16 := m.EmitConstInt(bCall, ir.TyI64, 16)
+	vSafe := m.NewVal(ir.TyRawPtr)
+	m.Emit(bCall, ir.Inst{Op: ir.OpAllocLinear, Dst: vSafe, TypeID: ir.TyRawPtr, A: 0, B: c16})
+	ca1 := m.ArgCount; m.AddArg(m.ParamVals[m.Funcs[fCaller].ParamStart]); m.AddArg(vSafe)
+	idxSafeCall := m.InstCount
+	m.Emit(bCall, ir.Inst{Op: ir.OpCall, TypeID: ir.TyVoid, A: fDisp, B: ca1, C: 2})
+
+	vRet := m.NewVal(ir.TyRawPtr)
+	m.Emit(bCall, ir.Inst{Op: ir.OpAllocLinear, Dst: vRet, TypeID: ir.TyRawPtr, A: 0, B: c16})
+	ca2 := m.ArgCount; m.AddArg(m.ParamVals[m.Funcs[fCaller].ParamStart]); m.AddArg(vRet)
+	idxRetCall := m.InstCount
+	m.Emit(bCall, ir.Inst{Op: ir.OpCall, TypeID: ir.TyVoid, A: fDisp, B: ca2, C: 2})
+	m.Emit(bCall, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	sumSt.ClearIndirectHints(&m)
+	sumSt.AddIndirectTarget(fCaller, idxSafeCall, fSafe)
+	sumSt.AddIndirectTarget(fCaller, idxRetCall, fSafe)
+	sumSt.AddIndirectTarget(fCaller, idxRetCall, fRetain)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged || sumSt.SiteCount != 2 {
+		t.Error("expected 2 sites and full convergence")
+	}
+	if sumSt.Sites[0].EscapeFlags != 0 {
+		t.Error("safe dispatch site must NOT inherit retaining sibling's SE_EscGlobal")
+	}
+	if (sumSt.Sites[1].EscapeFlags & verify.SE_EscGlobal) == 0 {
+		t.Error("mixed safe+retaining dispatch site must soundly inherit SE_EscGlobal")
+	}
+}
