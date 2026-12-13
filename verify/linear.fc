@@ -35,6 +35,25 @@ type LinearTrack struct {
 	Released bool
 	File     u16
 	Line     u32
+	Aliases  [8]u32
+	AliasCnt usize
+}
+
+func (lt const *LinearTrack) matchesVal(v u32) bool {
+	if v == 0 { return false }
+	if lt.PtrVal == v { return true }
+	for i := usize(0); i < lt.AliasCnt && i < len(lt.Aliases); i++ {
+		if lt.Aliases[i] == v { return true }
+	}
+	return false
+}
+
+func (lt *LinearTrack) addAlias(v u32) {
+	if v == 0 || lt.matchesVal(v) { return }
+	if lt.AliasCnt < len(lt.Aliases) {
+		lt.Aliases[lt.AliasCnt] = v
+		lt.AliasCnt++
+	}
 }
 
 func SyscallContractKind(trap i64) u8 {
@@ -99,9 +118,25 @@ func RunLinearAndTermination(m *ir.Module) {
 						lins[linCnt] = LinearTrack{PtrVal: ins.Dst, AllocID: ins.A, Released: false, File: ins.File, Line: ins.Line}
 						linCnt++
 					}
+				} else if ins.Op == ir.OpCopy || ins.Op == ir.OpCast || ins.Op == ir.OpFatMake || ins.Op == ir.OpFieldAddr || ins.Op == ir.OpIndexAddr {
+					if ins.Dst != 0 {
+						for li := usize(0); li < linCnt; li++ {
+							if lins[li].matchesVal(ins.A) || (ins.Op == ir.OpFatMake && lins[li].matchesVal(ins.B)) {
+								lins[li].addAlias(ins.Dst)
+							}
+						}
+					}
+				} else if ins.Op == ir.OpSelect {
+					if ins.Dst != 0 {
+						for li := usize(0); li < linCnt; li++ {
+							if lins[li].matchesVal(ins.B) || lins[li].matchesVal(ins.C) {
+								lins[li].addAlias(ins.Dst)
+							}
+						}
+					}
 				} else if ins.Op == ir.OpDealloc || ins.Op == ir.OpRelease {
 					for li := usize(0); li < linCnt; li++ {
-						if lins[li].PtrVal == ins.A {
+						if lins[li].matchesVal(ins.A) {
 							if lins[li].Released && ins.Op == ir.OpDealloc {
 								m.LinearBugs++
 								m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E005] double-dealloc of linear resource")
@@ -142,6 +177,26 @@ func RunLinearAndTermination(m *ir.Module) {
 							borrows[bi2].Mutated = true
 						}
 					}
+					// Track storing a linear handle into a local slot (propagate alias to slot)
+					// or into non-local memory (ownership transferred out of frame).
+					isLocalSlot := ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 && m.Insts[m.ValDefInst[ins.A]-1].Op == ir.OpAlloca
+					for li := usize(0); li < linCnt; li++ {
+						if lins[li].matchesVal(ins.B) {
+							if isLocalSlot {
+								lins[li].addAlias(ins.A)
+							} else {
+								lins[li].Released = true
+							}
+						}
+					}
+				} else if ins.Op == ir.OpLoad {
+					if ins.Dst != 0 {
+						for li := usize(0); li < linCnt; li++ {
+							if lins[li].matchesVal(ins.A) {
+								lins[li].addAlias(ins.Dst)
+							}
+						}
+					}
 				} else if ins.Op == ir.OpEndBorrow {
 					for bi2 := usize(0); bi2 < borCnt; bi2++ {
 						if borrows[bi2].Active && (borrows[bi2].BorrowVal == ins.A || (ins.B != 0 && borrows[bi2].BorrowID == ins.B)) {
@@ -150,10 +205,21 @@ func RunLinearAndTermination(m *ir.Module) {
 						}
 					}
 				} else if ins.Op == ir.OpReturn && ins.Aux >= 1 {
-					// Returning a linear pointer transfers ownership to caller (discharges local obligation!)
-					for li := usize(0); li < linCnt; li++ {
-						if lins[li].PtrVal == ins.A {
-							lins[li].Released = true
+					// Returning a linear pointer (directly or inside a fat pointer / multi-return) transfers ownership to caller.
+					if ins.Aux >= 2 {
+						for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
+							av := m.Args[ins.A+k]
+							for li := usize(0); li < linCnt; li++ {
+								if lins[li].matchesVal(av) {
+									lins[li].Released = true
+								}
+							}
+						}
+					} else {
+						for li := usize(0); li < linCnt; li++ {
+							if lins[li].matchesVal(ins.A) {
+								lins[li].Released = true
+							}
 						}
 					}
 				} else if ins.Op == ir.OpSyscall {

@@ -246,3 +246,31 @@ func TestSunderRustHornProphecyAndZaniBMCPassAndTrustGate(t *testing.T) {
 		t.Error("domination gate must fail when TrustBoundaries increase")
 	}
 }
+
+func TestLinearFatReturnOwnershipAndAuditJSON(t *testing.T) {
+	m.Reset("fat_return_owner", ir.LayoutX64())
+	p1 := [1]u32{ir.TyI64}
+	slTy := m.Types.InternSlice(ir.TyU8)
+	fid := m.AddFunc("make_buf", p1[:], slTy)
+	bb := m.AddBlock(fid, ir.HintNone)
+	n := m.FuncParamVal(fid, 0)
+	aid := m.AddAllocSite(fid, slTy, 0)
+	ptr := m.NewVal(ir.TyRawPtr)
+	m.Emit(bb, ir.Inst{Op: ir.OpAllocLinear, Dst: ptr, TypeID: slTy, A: aid, B: n})
+	sl := m.NewVal(slTy)
+	m.Emit(bb, ir.Inst{Op: ir.OpFatMake, Dst: sl, TypeID: slTy, A: ptr, B: n, C: n})
+	m.EmitRet(bb, sl)
+
+	verify.RunAll(&m, &andSt, &vrSt)
+	if !andSt.Converged {
+		t.Error("expected Andersen fixed point to converge on small module")
+	}
+	if m.LinearBugs != 0 || m.Strings.ErrorCount() != 0 {
+		t.Error("returning OpAllocLinear inside OpFatMake transfers ownership and must not report leak")
+	}
+	andSt.FinalHeapOps = 1
+	nJson := verify.EmitAuditJSON(&m, &andSt, jsonBuf[:])
+	if nJson < 100 {
+		t.Error("expected valid JSON evidence bundle with final_heap_ops and diagnostics")
+	}
+}

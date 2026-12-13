@@ -10,8 +10,19 @@ import (
 )
 
 const (
-	PtsWords usize = 8 // 8 * 64 = 512 alloc sites
+	PtsWords usize = ir.MaxAllocs / 64
 )
+
+func Ctz64(x u64) u32 {
+	var n u32 = 0
+	if (x & 0xFFFFFFFF) == 0 { n += 32; x >>= 32 }
+	if (x & 0xFFFF) == 0 { n += 16; x >>= 16 }
+	if (x & 0xFF) == 0 { n += 8; x >>= 8 }
+	if (x & 0xF) == 0 { n += 4; x >>= 4 }
+	if (x & 0x3) == 0 { n += 2; x >>= 2 }
+	if (x & 0x1) == 0 { n += 1 }
+	return n
+}
 
 type PtsSet struct {
 	W [PtsWords]u64
@@ -72,16 +83,21 @@ func (s const *PtsSet) PopCount() u32 {
 
 // AndersenState holds the whole-program points-to fixed-point arena (BSS-friendly).
 type AndersenState struct {
-	ValPts      [ir.MaxVals]PtsSet
-	FieldPts    [ir.MaxAllocs]PtsSet
-	GlobPts     PtsSet
-	RetPts      [ir.MaxFuncs]PtsSet
-	GlobAddrVal [ir.MaxVals]bool
-	Tier0Count  u32
-	Tier1Count  u32
-	Tier2LinCnt u32
-	Tier2RCCnt  u32
-	Tier3CycCnt u32
+	ValPts         [ir.MaxVals]PtsSet
+	FieldPts       [ir.MaxAllocs]PtsSet
+	GlobPts        PtsSet
+	RetPts         [ir.MaxFuncs]PtsSet
+	GlobAddrVal    [ir.MaxVals]bool
+	Tier0Count     u32
+	Tier1Count     u32
+	Tier2LinCnt    u32
+	Tier2RCCnt     u32
+	Tier3CycCnt    u32
+	FinalHeapOps   u32
+	FinalRegionOps u32
+	StaticPromoted u32
+	Converged      bool
+	AllocOverflow  bool
 }
 
 func (st *AndersenState) Reset(m const *ir.Module) {
@@ -91,6 +107,11 @@ func (st *AndersenState) Reset(m const *ir.Module) {
 	st.Tier2LinCnt = 0
 	st.Tier2RCCnt = 0
 	st.Tier3CycCnt = 0
+	st.FinalHeapOps = 0
+	st.FinalRegionOps = 0
+	st.StaticPromoted = 0
+	st.Converged = false
+	st.AllocOverflow = false
 	for i := u32(0); i < m.ValCount && usize(i) < ir.MaxVals; i++ {
 		st.ValPts[i] = PtsSet{}
 		st.GlobAddrVal[i] = false
@@ -103,11 +124,30 @@ func (st *AndersenState) Reset(m const *ir.Module) {
 	}
 }
 
+// FirstSet returns the lowest set bit >= 1 (< limit), or 0 if none.
+func (s const *PtsSet) FirstSet(limit u32) u32 {
+	for wi := usize(0); wi < PtsWords; wi++ {
+		w := s.W[wi]
+		if wi == 0 { w &= ^u64(1) }
+		if w != 0 {
+			bit := u32(wi<<6) + Ctz64(w)
+			if bit < limit { return bit }
+			return 0
+		}
+	}
+	return 0
+}
+
 func propagateFieldPts(m const *ir.Module, st const *AndersenState, seed *PtsSet) {
 	for pass := u32(0); pass < 32; pass++ {
 		changed := false
-		for a := u32(1); a < m.AllocCount; a++ {
-			if seed.Has(a) {
+		for wi := usize(0); wi < PtsWords; wi++ {
+			w := seed.W[wi]
+			if wi == 0 { w &= ^u64(1) }
+			for step := u32(0); step < 64 && w != 0; step++ {
+				a := u32(wi<<6) + Ctz64(w)
+				w &= w - 1
+				if a >= m.AllocCount { break }
 				if seed.UnionFrom(&st.FieldPts[a]) {
 					changed = true
 				}
@@ -151,6 +191,7 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 
 	// 2. Bounded fixed-point inclusion constraint propagation (Layer-2 Total)
 	var iters u32 = 0
+	st.Converged = false
 	for pass := u32(0); pass < 64; pass++ {
 		changed := false
 		iters++
@@ -176,37 +217,85 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 							changed = true
 						}
 					}
-				} else if op == ir.OpStore && ins.A != 0 && ins.B != 0 {
-					// *ptr(A) = val(B) => for each o in pts(A): field_pts(o) |= pts(B)
-					if st.GlobAddrVal[ins.A] {
-						if st.GlobPts.UnionFrom(&st.ValPts[ins.B]) { changed = true }
+				} else if op == ir.OpSelect && ins.Dst != 0 {
+					if ins.B != 0 {
+						if st.ValPts[ins.Dst].UnionFrom(&st.ValPts[ins.B]) { changed = true }
+						if st.GlobAddrVal[ins.B] && !st.GlobAddrVal[ins.Dst] { st.GlobAddrVal[ins.Dst] = true; changed = true }
 					}
-					for a := u32(1); a < m.AllocCount; a++ {
-						if st.ValPts[ins.A].Has(a) {
-							if st.FieldPts[a].UnionFrom(&st.ValPts[ins.B]) { changed = true }
+					if ins.C != 0 {
+						if st.ValPts[ins.Dst].UnionFrom(&st.ValPts[ins.C]) { changed = true }
+						if st.GlobAddrVal[ins.C] && !st.GlobAddrVal[ins.Dst] { st.GlobAddrVal[ins.Dst] = true; changed = true }
+					}
+				} else if (op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg) && ins.A != 0 {
+					storeVal := ins.B
+					if op == ir.OpCmpXchg { storeVal = ins.C }
+					if storeVal != 0 {
+						// *ptr(A) = val => for each o in pts(A): field_pts(o) |= pts(val)
+						if st.GlobAddrVal[ins.A] {
+							if st.GlobPts.UnionFrom(&st.ValPts[storeVal]) { changed = true }
+						}
+						for wi := usize(0); wi < PtsWords; wi++ {
+							w := st.ValPts[ins.A].W[wi]
+							if wi == 0 { w &= ^u64(1) }
+							for step := u32(0); step < 64 && w != 0; step++ {
+								a := u32(wi<<6) + Ctz64(w)
+								w &= w - 1
+								if a >= m.AllocCount { break }
+								if st.FieldPts[a].UnionFrom(&st.ValPts[storeVal]) { changed = true }
+							}
+						}
+					}
+					if (op == ir.OpAtomicRMW || op == ir.OpCmpXchg) && ins.Dst != 0 {
+						if st.GlobAddrVal[ins.A] {
+							if st.ValPts[ins.Dst].UnionFrom(&st.GlobPts) { changed = true }
+						}
+						for wi := usize(0); wi < PtsWords; wi++ {
+							w := st.ValPts[ins.A].W[wi]
+							if wi == 0 { w &= ^u64(1) }
+							for step := u32(0); step < 64 && w != 0; step++ {
+								a := u32(wi<<6) + Ctz64(w)
+								w &= w - 1
+								if a >= m.AllocCount { break }
+								if st.ValPts[ins.Dst].UnionFrom(&st.FieldPts[a]) { changed = true }
+							}
 						}
 					}
 				} else if op == ir.OpMemCopy && ins.A != 0 && ins.B != 0 {
 					// memcpy(dst=A, src=B): propagate FieldPts(src) -> FieldPts(dst) / GlobPts
-					for sb := u32(1); sb < m.AllocCount; sb++ {
-						if st.ValPts[ins.B].Has(sb) {
+					for swi := usize(0); swi < PtsWords; swi++ {
+						sw := st.ValPts[ins.B].W[swi]
+						if swi == 0 { sw &= ^u64(1) }
+						for sstep := u32(0); sstep < 64 && sw != 0; sstep++ {
+							sb := u32(swi<<6) + Ctz64(sw)
+							sw &= sw - 1
+							if sb >= m.AllocCount { break }
 							if st.GlobAddrVal[ins.A] {
 								if st.GlobPts.UnionFrom(&st.FieldPts[sb]) { changed = true }
 							}
-							for da := u32(1); da < m.AllocCount; da++ {
-								if st.ValPts[ins.A].Has(da) {
+							for dwi := usize(0); dwi < PtsWords; dwi++ {
+								dw := st.ValPts[ins.A].W[dwi]
+								if dwi == 0 { dw &= ^u64(1) }
+								for dstep := u32(0); dstep < 64 && dw != 0; dstep++ {
+									da := u32(dwi<<6) + Ctz64(dw)
+									dw &= dw - 1
+									if da >= m.AllocCount { break }
 									if st.FieldPts[da].UnionFrom(&st.FieldPts[sb]) { changed = true }
 								}
 							}
 						}
 					}
-				} else if op == ir.OpLoad && ins.Dst != 0 && ins.A != 0 {
+				} else if (op == ir.OpLoad || op == ir.OpAtomicLoad) && ins.Dst != 0 && ins.A != 0 {
 					// dst = *ptr(A) => for each o in pts(A): pts(dst) |= field_pts(o)
 					if st.GlobAddrVal[ins.A] {
 						if st.ValPts[ins.Dst].UnionFrom(&st.GlobPts) { changed = true }
 					}
-					for a := u32(1); a < m.AllocCount; a++ {
-						if st.ValPts[ins.A].Has(a) {
+					for wi := usize(0); wi < PtsWords; wi++ {
+						w := st.ValPts[ins.A].W[wi]
+						if wi == 0 { w &= ^u64(1) }
+						for step := u32(0); step < 64 && w != 0; step++ {
+							a := u32(wi<<6) + Ctz64(w)
+							w &= w - 1
+							if a >= m.AllocCount { break }
 							if st.ValPts[ins.Dst].UnionFrom(&st.FieldPts[a]) { changed = true }
 						}
 					}
@@ -224,8 +313,9 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 					for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
 						av := m.Args[ins.B+k]
 						pv := m.ParamVals[callee.ParamStart+k]
-						if av != 0 && pv != 0 && st.ValPts[pv].UnionFrom(&st.ValPts[av]) {
-							changed = true
+						if av != 0 && pv != 0 {
+							if st.ValPts[pv].UnionFrom(&st.ValPts[av]) { changed = true }
+							if st.GlobAddrVal[av] && !st.GlobAddrVal[pv] { st.GlobAddrVal[pv] = true; changed = true }
 						}
 					}
 					if ins.Dst != 0 && st.ValPts[ins.Dst].UnionFrom(&st.RetPts[ins.A]) {
@@ -233,8 +323,13 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 					}
 				} else if op == ir.OpContStart && ins.B != 0 {
 					// Escapes across fiber/continuation boundary!
-					for a := u32(1); a < m.AllocCount; a++ {
-						if st.ValPts[ins.B].Has(a) {
+					for wi := usize(0); wi < PtsWords; wi++ {
+						w := st.ValPts[ins.B].W[wi]
+						if wi == 0 { w &= ^u64(1) }
+						for step := u32(0); step < 64 && w != 0; step++ {
+							a := u32(wi<<6) + Ctz64(w)
+							w &= w - 1
+							if a >= m.AllocCount { break }
 							m.Allocs[a].Flags |= ir.AFEscapesFiber
 						}
 					}
@@ -242,6 +337,7 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 			}
 		}
 		if !changed {
+			st.Converged = true
 			break
 		}
 	}
@@ -263,8 +359,13 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 		for pi := u32(0); pi < fn.ParamCount; pi++ {
 			pv := m.ParamVals[fn.ParamStart+pi]
 			if pv != 0 && pv < m.ValCount {
-				for pa := u32(1); pa < m.AllocCount; pa++ {
-					if st.ValPts[pv].Has(pa) {
+				for wi := usize(0); wi < PtsWords; wi++ {
+					w := st.ValPts[pv].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						pa := u32(wi<<6) + Ctz64(w)
+						w &= w - 1
+						if pa >= m.AllocCount { break }
 						_ = paramFieldReach.UnionFrom(&st.FieldPts[pa])
 					}
 				}
@@ -283,7 +384,28 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 		}
 	}
 
-	// 4. Classify every AllocSite into 5-Tier Zero-GC Memory Engine & stamp ProofFlags
+	// 4. Single-pass O(InstCount) alias count across all stores/retains
+	var aliasCnts [ir.MaxAllocs]u8
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if (ins.Op == ir.OpRetain || ins.Op == ir.OpStore) && ins.B != 0 {
+				for wi := usize(0); wi < PtsWords; wi++ {
+					w := st.ValPts[ins.B].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						a := u32(wi<<6) + Ctz64(w)
+						w &= w - 1
+						if a >= m.AllocCount { break }
+						if aliasCnts[a] < 250 { aliasCnts[a]++ }
+					}
+				}
+			}
+		}
+	}
+
+	// 5. Classify every AllocSite into 5-Tier Zero-GC Memory Engine & stamp ProofFlags
 	for a := u32(1); a < m.AllocCount; a++ {
 		site := &m.Allocs[a]
 		// Detect direct or transitive self-referential cycle (a in field_pts+(a))
@@ -293,17 +415,7 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 			site.Flags |= ir.AFCyclic
 		}
 
-		// Count distinct aliasing stores/retains targeting `a`
-		var aliasCnt u8 = 0
-		for bi := u32(1); bi < m.BlockCount; bi++ {
-			blk := m.Blocks[bi]
-			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
-				if (ins.Op == ir.OpRetain || ins.Op == ir.OpStore) && ins.B != 0 && st.ValPts[ins.B].Has(a) {
-					if aliasCnt < 250 { aliasCnt++ }
-				}
-			}
-		}
+		aliasCnt := aliasCnts[a]
 		site.AliasCount = aliasCnt
 
 		// Tier decision: cheapest sound tier!
@@ -349,11 +461,9 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 				}
 				if pc == 1 {
 					// Check if the single target is uniquely owned / stack-local
-					for a := u32(1); a < m.AllocCount; a++ {
-						if st.ValPts[ins.A].Has(a) && (m.Allocs[a].Flags&ir.AFUniqueLinear) != 0 {
-							m.AddProofFlags(blk.FuncID, idx, ir.PassAndersen, ir.PFNoAlias|ir.PFDataRaceFree)
-							break
-						}
+					a := st.ValPts[ins.A].FirstSet(m.AllocCount)
+					if a != 0 && (m.Allocs[a].Flags&ir.AFUniqueLinear) != 0 {
+						m.AddProofFlags(blk.FuncID, idx, ir.PassAndersen, ir.PFNoAlias|ir.PFDataRaceFree)
 					}
 				}
 			}

@@ -40,7 +40,42 @@ func EmitAuditJSON(m const *ir.Module, andSt const *AndersenState, buf []byte) u
 	ir.BufAppendU64(buf, &pos, u64(andSt.Tier2RCCnt))
 	ir.BufAppendStr(buf, &pos, ",\n    \"tier3_cycle\": ")
 	ir.BufAppendU64(buf, &pos, u64(andSt.Tier3CycCnt))
-	ir.BufAppendStr(buf, &pos, "\n  },\n  \"proof_lineage\": {\n    \"entries\": ")
+	ir.BufAppendStr(buf, &pos, ",\n    \"static_promoted\": ")
+	ir.BufAppendU64(buf, &pos, u64(andSt.StaticPromoted))
+	ir.BufAppendStr(buf, &pos, ",\n    \"final_heap_ops\": ")
+	ir.BufAppendU64(buf, &pos, u64(andSt.FinalHeapOps))
+	ir.BufAppendStr(buf, &pos, ",\n    \"final_region_ops\": ")
+	ir.BufAppendU64(buf, &pos, u64(andSt.FinalRegionOps))
+	ir.BufAppendStr(buf, &pos, ",\n    \"alloc_overflow\": ")
+	if andSt.AllocOverflow { ir.BufAppendStr(buf, &pos, "true") } else { ir.BufAppendStr(buf, &pos, "false") }
+	ir.BufAppendStr(buf, &pos, ",\n    \"analysis_converged\": ")
+	if andSt.Converged { ir.BufAppendStr(buf, &pos, "true") } else { ir.BufAppendStr(buf, &pos, "false") }
+	ir.BufAppendStr(buf, &pos, "\n  },\n  \"diagnostics\": [")
+	for di := u32(0); di < m.Strings.DiagCount; di++ {
+		d := m.Strings.Diags[di]
+		if di > 0 { ir.BufAppendStr(buf, &pos, ", ") }
+		ir.BufAppendStr(buf, &pos, "{\"file_id\": ")
+		ir.BufAppendU64(buf, &pos, u64(d.FileID))
+		ir.BufAppendStr(buf, &pos, ", \"line\": ")
+		ir.BufAppendU64(buf, &pos, u64(d.Line))
+		ir.BufAppendStr(buf, &pos, ", \"is_warn\": ")
+		if d.IsWarn { ir.BufAppendStr(buf, &pos, "true") } else { ir.BufAppendStr(buf, &pos, "false") }
+		ir.BufAppendStr(buf, &pos, ", \"message\": \"")
+		msg := m.Strings.DiagBuf[usize(d.MsgOff) : usize(d.MsgOff)+usize(d.MsgLen)]
+		for mi := usize(0); mi < len(msg); mi++ {
+			ch := msg[mi]
+			if ch == '"' || ch == '\\' {
+				ir.BufAppendByte(buf, &pos, '\\')
+				ir.BufAppendByte(buf, &pos, ch)
+			} else if ch == '\n' {
+				ir.BufAppendStr(buf, &pos, "\\n")
+			} else if ch >= 32 {
+				ir.BufAppendByte(buf, &pos, ch)
+			}
+		}
+		ir.BufAppendStr(buf, &pos, "\"}")
+	}
+	ir.BufAppendStr(buf, &pos, "],\n  \"proof_lineage\": {\n    \"entries\": ")
 	ir.BufAppendU64(buf, &pos, u64(m.LineageCount))
 	ir.BufAppendStr(buf, &pos, ",\n    \"head_witness\": \"")
 	var hw u64 = 0
@@ -68,13 +103,19 @@ func EmitAuditJSON(m const *ir.Module, andSt const *AndersenState, buf []byte) u
 	return pos
 }
 
-// RunAll executes the complete fMIR formal verification suite in canonical order.
-func RunAll(m *ir.Module, andSt *AndersenState, vrSt *VRangeState) {
-	_ = ir.LowerBuiltInDialects(m)
-	SolveAndersen(m, andSt)
+// RunPostAndersenChecks runs value-range, linearity/borrow, prophecy, temporal,
+// and GPU eligibility checks on a module (can be run after frontend promotions & opt).
+func RunPostAndersenChecks(m *ir.Module, vrSt *VRangeState) {
 	RunVRange(m, vrSt)
 	RunLinearAndTermination(m)
 	_ = RunRustHornProphecy(m)
 	RunTemporalChecks(m)
 	RunGPUGate(m)
+}
+
+// RunAll executes the complete fMIR formal verification suite in canonical order.
+func RunAll(m *ir.Module, andSt *AndersenState, vrSt *VRangeState) {
+	_ = ir.LowerBuiltInDialects(m)
+	SolveAndersen(m, andSt)
+	RunPostAndersenChecks(m, vrSt)
 }
