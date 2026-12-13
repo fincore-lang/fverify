@@ -138,8 +138,10 @@ type SummaryState struct {
 	LocalToVal      [MaxLocalVals]u32 // compact local index -> ValueID (for O(localValCnt) cleanup!)
 	InstToObj       [MaxLocalVals]u32 // compact local value index -> localObj ID
 	LocalSiteIdx    [MaxLocalObjs]i32 // localObj -> index in Sites (-1 if param/fresh/special)
-	LocalObjKind    [MaxLocalObjs]u8  // 1=param, 2=localAlloc, 3=callFresh, 4=global, 5=static, 6=unknown
-	LocalObjParam   [MaxLocalObjs]u8  // param index if kind==1
+	LocalObjKind    [MaxLocalObjs]u8  // 1=param, 2=localAlloc, 3=callFresh, 4=global, 5=static, 6=unknown, 7=paramField
+	LocalObjParam   [MaxLocalObjs]u8  // param index if kind==1 or kind==7
+	LocalObjParent  [MaxLocalObjs]u32 // parent localObj if kind==7
+	LocalObjOff     [MaxLocalObjs]u32 // field byte offset if kind==7
 	LocalObjEsc     [MaxLocalObjs]u16 // SE_* flags for this local object
 	LocalObjRetM    [MaxLocalObjs]u8
 	LocalObjParM    [MaxLocalObjs]u8
@@ -331,6 +333,13 @@ func buildCallGraphAndSCC(m const *ir.Module, st *SummaryState) {
 	}
 }
 
+func fmirTypeCanHoldPtr(ty u32) bool {
+	if ty == ir.TyVoid || ty == ir.TyBool || ty == ir.TyI8 || ty == ir.TyU8 || ty == ir.TyI16 || ty == ir.TyU16 || ty == ir.TyI32 || ty == ir.TyU32 || ty == ir.TyF32 || ty == ir.TyF64 {
+		return false
+	}
+	return true
+}
+
 // Bitset helpers over st.WorkBits with dynamic per-function `stride` words!
 func wbSet(bits []u64, base usize, bit u32) bool {
 	wi := base + usize(bit>>6)
@@ -496,6 +505,58 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		}
 	}
 
+	// Collect distinct OpFieldAddr offsets (up to 16) for field-sensitive parameter tracking
+	// (prevents e.g. `b.err = io.EOF` from poisoning `b.buf` with ObjGlobal!)
+	var fieldOffs [16]u32
+	fieldOffCnt := usize(0)
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == ir.OpFieldAddr {
+				seen := false
+				for fi2 := usize(0); fi2 < fieldOffCnt; fi2++ {
+					if fieldOffs[fi2] == ins.B { seen = true; break }
+				}
+				if !seen && fieldOffCnt < 16 {
+					fieldOffs[fieldOffCnt] = ins.B
+					fieldOffCnt++
+				}
+			}
+		}
+	}
+	// Allocate field sub-objects for each parameter & distinct offset
+	var paramFieldObj [MaxSumParams][16]u32
+	if fieldOffCnt > 0 && pCnt > 0 {
+		for p := u32(0); p < pCnt; p++ {
+			for fo := usize(0); fo < fieldOffCnt; fo++ {
+				if usize(objCnt) >= MaxLocalObjs {
+					budgetHit = true; break
+				}
+				oid := objCnt
+				objCnt++
+				st.LocalObjKind[oid] = 7
+				st.LocalObjParam[oid] = u8(p)
+				st.LocalObjParent[oid] = ObjFirstP + p
+				st.LocalObjOff[oid] = fieldOffs[fo]
+				st.LocalObjEsc[oid] = 0
+				st.LocalObjRetM[oid] = 0
+				st.LocalObjParM[oid] = 0
+				st.LocalObjInter[oid] = true
+				st.LocalSiteIdx[oid] = -1
+				paramFieldObj[p][fo] = oid
+			}
+		}
+	}
+	findParamField := func(p u8, off u32) u32 {
+		for fo := usize(0); fo < fieldOffCnt; fo++ {
+			if fieldOffs[fo] == off {
+				return paramFieldObj[usize(p)][fo]
+			}
+		}
+		return 0
+	}
+
 	stride := usize((objCnt + 63) / 64)
 	if stride == 0 { stride = 1 }
 	valWords := valSpan * stride
@@ -603,7 +664,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				ins := m.Insts[idx]
 				op := ins.Op
 
-				if op == ir.OpCopy || op == ir.OpCast || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatData || op == ir.OpFieldAddr || op == ir.OpIndexAddr {
+				if op == ir.OpCopy || op == ir.OpCast || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatData || op == ir.OpIndexAddr {
 					db, okD := valBase(ins.Dst)
 					ab, okA := valBase(ins.A)
 					if okD && okA {
@@ -611,8 +672,32 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 						dlv, _ := localIdx(ins.Dst)
 						alv, _ := localIdx(ins.A)
 						if st.ValIsGlobAddr[alv] && !st.ValIsGlobAddr[dlv] { st.ValIsGlobAddr[dlv] = true; changed = true }
-						if (op == ir.OpFieldAddr || op == ir.OpIndexAddr || st.ValIsInterior[alv]) && !st.ValIsInterior[dlv] {
+						if (op == ir.OpIndexAddr || st.ValIsInterior[alv]) && !st.ValIsInterior[dlv] {
 							st.ValIsInterior[dlv] = true; changed = true
+						}
+					}
+				} else if op == ir.OpFieldAddr {
+					db, okD := valBase(ins.Dst)
+					ab, okA := valBase(ins.A)
+					if okD && okA {
+						dlv, _ := localIdx(ins.Dst)
+						alv, _ := localIdx(ins.A)
+						if st.ValIsGlobAddr[alv] && !st.ValIsGlobAddr[dlv] { st.ValIsGlobAddr[dlv] = true; changed = true }
+						if !st.ValIsInterior[dlv] { st.ValIsInterior[dlv] = true; changed = true }
+						for w := usize(0); w < stride; w++ {
+							bits := st.WorkBits[ab+w]
+							for step := u32(0); step < 64 && bits != 0; step++ {
+								o := u32(w<<6) + Ctz64(bits)
+								bits &= bits - 1
+								if o >= objCnt { break }
+								tgt := o
+								if st.LocalObjKind[o] == 1 {
+									if sub := findParamField(st.LocalObjParam[o], ins.B); sub != 0 {
+										tgt = sub
+									}
+								}
+								if wbSet(st.WorkBits[:], db, tgt) { changed = true }
+							}
 						}
 					}
 				} else if op == ir.OpFatMake {
@@ -680,6 +765,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
 					db, okD := valBase(ins.Dst)
 					ab, okA := valBase(ins.A)
+					canPtr := fmirTypeCanHoldPtr(ins.TypeID)
 					if okA {
 						// Mark param read effect
 						for w := usize(0); w < stride; w++ {
@@ -688,18 +774,23 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 								o := u32(w<<6) + Ctz64(bits)
 								bits &= bits - 1
 								if o >= objCnt { break }
-								if st.LocalObjKind[o] == 1 {
+								if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
 									p := usize(st.LocalObjParam[o])
 									if (cur.ParamEff[p] & PE_Read) == 0 { cur.ParamEff[p] |= PE_Read; changed = true }
 								}
-								if okD {
+								if okD && canPtr {
 									if o == ObjGlobal {
 										if wbSet(st.WorkBits[:], db, ObjGlobal) { changed = true }
 									} else if o == ObjUnknown {
 										if wbSet(st.WorkBits[:], db, ObjUnknown) { changed = true }
 									} else if st.LocalObjKind[o] == 1 {
-										// Reading through a param yields values reachable from that param (and unknown external memory)
+										// Reading through a param yields values reachable from that param
 										if wbUnion(st.WorkBits[:], db, fldBase(o), stride) { changed = true }
+										if wbSet(st.WorkBits[:], db, o) { changed = true }
+									} else if st.LocalObjKind[o] == 7 {
+										// Field-sensitive load from param field: read ONLY this field + base whole-struct stores!
+										if wbUnion(st.WorkBits[:], db, fldBase(o), stride) { changed = true }
+										if wbUnion(st.WorkBits[:], db, fldBase(st.LocalObjParent[o]), stride) { changed = true }
 										if wbSet(st.WorkBits[:], db, o) { changed = true }
 									} else {
 										if wbUnion(st.WorkBits[:], db, fldBase(o), stride) { changed = true }
@@ -713,6 +804,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					if op == ir.OpCmpXchg { srcV = ins.C }
 					ab, okA := valBase(ins.A)
 					sb, okS := valBase(srcV)
+					canPtr := fmirTypeCanHoldPtr(ins.TypeID)
 					if okA {
 						for w := usize(0); w < stride; w++ {
 							bits := st.WorkBits[ab+w]
@@ -720,11 +812,11 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 								o := u32(w<<6) + Ctz64(bits)
 								bits &= bits - 1
 								if o >= objCnt { break }
-								if st.LocalObjKind[o] == 1 {
+								if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
 									p := usize(st.LocalObjParam[o])
 									if (cur.ParamEff[p] & PE_Write) == 0 { cur.ParamEff[p] |= PE_Write; changed = true }
 								}
-								if okS {
+								if okS && canPtr {
 									if o == ObjGlobal {
 										if markEscFromVal(srcV, SE_EscGlobal|SE_NonLIFO, 0, 0, false, false) { changed = true }
 									} else if o == ObjUnknown {
@@ -732,7 +824,65 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 									} else {
 										if wbUnion(st.WorkBits[:], fldBase(o), sb, stride) { changed = true }
 										if st.LocalObjKind[o] == 1 {
+											// Whole-struct store to base param also writes into all tracked field sub-objects
+											p := st.LocalObjParam[o]
+											for fo := usize(0); fo < fieldOffCnt; fo++ {
+												sub := paramFieldObj[usize(p)][fo]
+												if sub != 0 && wbUnion(st.WorkBits[:], fldBase(sub), sb, stride) { changed = true }
+											}
+											if markEscFromVal(srcV, SE_EscParam|SE_NonLIFO, 0, p, false, true) { changed = true }
+										} else if st.LocalObjKind[o] == 7 {
 											if markEscFromVal(srcV, SE_EscParam|SE_NonLIFO, 0, st.LocalObjParam[o], false, true) { changed = true }
+										}
+									}
+								}
+							}
+						}
+					}
+				} else if op == ir.OpMemCopy {
+					ab, okA := valBase(ins.A)
+					bb, okB := valBase(ins.B)
+					if okA && okB {
+						for w := usize(0); w < stride; w++ {
+							bits := st.WorkBits[ab+w]
+							for step := u32(0); step < 64 && bits != 0; step++ {
+								o := u32(w<<6) + Ctz64(bits)
+								bits &= bits - 1
+								if o >= objCnt { break }
+								if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
+									p := usize(st.LocalObjParam[o])
+									if (cur.ParamEff[p] & PE_Write) == 0 { cur.ParamEff[p] |= PE_Write; changed = true }
+								}
+								for sw := usize(0); sw < stride; sw++ {
+									sbits := st.WorkBits[bb+sw]
+									for sstep := u32(0); sstep < 64 && sbits != 0; sstep++ {
+										so := u32(sw<<6) + Ctz64(sbits)
+										sbits &= sbits - 1
+										if so >= objCnt { break }
+										if st.LocalObjKind[so] == 1 || st.LocalObjKind[so] == 7 {
+											sp := usize(st.LocalObjParam[so])
+											if (cur.ParamEff[sp] & PE_Read) == 0 { cur.ParamEff[sp] |= PE_Read; changed = true }
+										}
+										if o == ObjGlobal {
+											if so >= 3 && (st.LocalObjEsc[so]&(SE_EscGlobal|SE_NonLIFO)) != (SE_EscGlobal|SE_NonLIFO) {
+												st.LocalObjEsc[so] |= SE_EscGlobal | SE_NonLIFO; changed = true
+											}
+										} else if o == ObjUnknown {
+											if so >= 3 && (st.LocalObjEsc[so]&(SE_EscUnknown|SE_NonLIFO)) != (SE_EscUnknown|SE_NonLIFO) {
+												st.LocalObjEsc[so] |= SE_EscUnknown | SE_NonLIFO; changed = true
+											}
+										} else {
+											if wbUnion(st.WorkBits[:], fldBase(o), fldBase(so), stride) { changed = true }
+											if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
+												dp := st.LocalObjParam[o]
+												if so >= 3 && (st.LocalObjKind[so] == 1 || st.LocalObjKind[so] == 7) {
+													pm := u8(1) << dp
+													if (st.LocalObjParM[so] & pm) == 0 { st.LocalObjParM[so] |= pm; changed = true }
+													if (st.LocalObjEsc[so] & (SE_EscParam | SE_NonLIFO)) != (SE_EscParam | SE_NonLIFO) {
+														st.LocalObjEsc[so] |= SE_EscParam | SE_NonLIFO; changed = true
+													}
+												}
+											}
 										}
 									}
 								}
@@ -810,7 +960,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 											o := u32(w<<6) + Ctz64(bits)
 											bits &= bits - 1
 											if o >= objCnt { break }
-											if st.LocalObjKind[o] == 1 {
+											if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
 												cp := usize(st.LocalObjParam[o])
 												if (cur.ParamEff[cp] & (pe & (PE_Read | PE_Write))) != (pe & (PE_Read | PE_Write)) {
 													cur.ParamEff[cp] |= (pe & (PE_Read | PE_Write))
@@ -839,7 +989,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 															if markEscFromVal(av, SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
 														} else {
 															if wbUnion(st.WorkBits[:], fldBase(o), abSrc, stride) { changed = true }
-															if st.LocalObjKind[o] == 1 {
+															if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
 																if markEscFromVal(av, SE_EscParam|SE_NonLIFO, 0, st.LocalObjParam[o], false, true) { changed = true }
 															}
 														}
@@ -902,6 +1052,17 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 			rm := st.LocalObjRetM[o]
 			pm := st.LocalObjParM[o]
 			if ef == 0 && rm == 0 && pm == 0 { continue }
+			if st.LocalObjKind[o] == 1 {
+				p := st.LocalObjParam[o]
+				for fo := usize(0); fo < fieldOffCnt; fo++ {
+					sub := paramFieldObj[usize(p)][fo]
+					if sub != 0 {
+						if (st.LocalObjEsc[sub] & ef) != ef { st.LocalObjEsc[sub] |= ef; changed = true }
+						if (st.LocalObjRetM[sub] & rm) != rm { st.LocalObjRetM[sub] |= rm; changed = true }
+						if (st.LocalObjParM[sub] & pm) != pm { st.LocalObjParM[sub] |= pm; changed = true }
+					}
+				}
+			}
 			fb := fldBase(o)
 			for w := usize(0); w < stride; w++ {
 				bits := st.WorkBits[fb+w]
@@ -934,7 +1095,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 			ef := st.LocalObjEsc[o]
 			rm := st.LocalObjRetM[o]
 			pm := st.LocalObjParM[o]
-			if k == 1 {
+			if k == 1 || k == 7 {
 				p := usize(st.LocalObjParam[o])
 				if (ef & SE_EscGlobal) != 0 { cur.ParamEff[p] |= PE_EscGlobal }
 				if (ef & SE_EscFiber) != 0 { cur.ParamEff[p] |= PE_EscFiber }

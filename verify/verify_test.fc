@@ -593,3 +593,57 @@ func TestCompositionalSummaryDispatchSiteHints(t *testing.T) {
 		t.Error("mixed safe+retaining dispatch site must soundly inherit SE_EscGlobal")
 	}
 }
+
+func TestCompositionalSummaryFieldSensitivity(t *testing.T) {
+	// Positive: storing a global into field offset 24 (`r.err = globalErr`) must NOT
+	// poison field offset 0 (`r.buf`) with ObjGlobal!
+	// Negative: storing a global into field offset 24 and then dereferencing field offset 24
+	// to store `x` MUST still propagate PE_EscGlobal to `x`!
+	m.Reset("field_sens", ir.LayoutX64())
+	gErr := m.AddGlobal("g_eof", ir.TyRawPtr, ir.AddrGeneric, true, false)
+
+	p2 := [2]u32{ir.TyRawPtr, ir.TyRawPtr}
+	fSafe := m.AddFunc("distinctFields", p2[:], ir.TyVoid)
+	bS := m.AddBlock(fSafe, ir.HintNone)
+	rS := m.ParamVals[m.Funcs[fSafe].ParamStart]
+	xS := m.ParamVals[m.Funcs[fSafe].ParamStart+1]
+	gA := m.NewVal(ir.TyRawPtr)
+	m.Emit(bS, ir.Inst{Op: ir.OpAddrGlobal, Dst: gA, TypeID: ir.TyRawPtr, A: gErr})
+	fErr := m.NewVal(ir.TyRawPtr)
+	m.Emit(bS, ir.Inst{Op: ir.OpFieldAddr, Dst: fErr, TypeID: ir.TyRawPtr, A: rS, B: 24})
+	m.Emit(bS, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: fErr, B: gA})
+	fBuf := m.NewVal(ir.TyRawPtr)
+	m.Emit(bS, ir.Inst{Op: ir.OpFieldAddr, Dst: fBuf, TypeID: ir.TyRawPtr, A: rS, B: 0})
+	bufP := m.NewVal(ir.TyRawPtr)
+	m.Emit(bS, ir.Inst{Op: ir.OpLoad, Dst: bufP, TypeID: ir.TyRawPtr, A: fBuf})
+	m.Emit(bS, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: bufP, B: xS})
+	m.Emit(bS, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	fLeak := m.AddFunc("sameFieldLeak", p2[:], ir.TyVoid)
+	bL := m.AddBlock(fLeak, ir.HintNone)
+	rL := m.ParamVals[m.Funcs[fLeak].ParamStart]
+	xL := m.ParamVals[m.Funcs[fLeak].ParamStart+1]
+	gA2 := m.NewVal(ir.TyRawPtr)
+	m.Emit(bL, ir.Inst{Op: ir.OpAddrGlobal, Dst: gA2, TypeID: ir.TyRawPtr, A: gErr})
+	fErr2 := m.NewVal(ir.TyRawPtr)
+	m.Emit(bL, ir.Inst{Op: ir.OpFieldAddr, Dst: fErr2, TypeID: ir.TyRawPtr, A: rL, B: 24})
+	m.Emit(bL, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: fErr2, B: gA2})
+	fErrRead := m.NewVal(ir.TyRawPtr)
+	m.Emit(bL, ir.Inst{Op: ir.OpFieldAddr, Dst: fErrRead, TypeID: ir.TyRawPtr, A: rL, B: 24})
+	errP := m.NewVal(ir.TyRawPtr)
+	m.Emit(bL, ir.Inst{Op: ir.OpLoad, Dst: errP, TypeID: ir.TyRawPtr, A: fErrRead})
+	m.Emit(bL, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: errP, B: xL})
+	m.Emit(bL, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged {
+		t.Error("field sensitivity test did not converge")
+	}
+	if (sumSt.Summaries[fSafe].ParamEff[1] & verify.PE_EscGlobal) != 0 {
+		t.Error("distinctFields must NOT taint x with PE_EscGlobal from unrelated field r.err")
+	}
+	if (sumSt.Summaries[fLeak].ParamEff[1] & verify.PE_EscGlobal) == 0 {
+		t.Error("sameFieldLeak MUST soundly taint x with PE_EscGlobal when written through r.err")
+	}
+}
