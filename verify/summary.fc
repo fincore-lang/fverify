@@ -1,0 +1,1033 @@
+// Compositional Bottom-Up SCC Function Summary Engine (`verify/summary.fc`).
+//
+// Implements Stage 2 of the ZeroGo / FinCore verification architecture:
+//   1. Call graph construction (direct OpCall + caller-supplied indirect/interface targets)
+//   2. Iterative Tarjan SCC decomposition in callee-before-caller topological order
+//   3. Per-function adaptive local object sets (1 word for small functions, multi-word
+//      for giant functions with thousands of sites — independent of global AllocCount!)
+//   4. Rich per-parameter effects (Read, Write, EscGlobal, EscFiber, EscUnknown,
+//      ParamRetMask, ParamStoreToParam) and per-return-slot origins (FreshAlloc,
+//      ParamAlias, InteriorPtr, Static, Unknown)
+//   5. Context-sensitive per-call-site summary application with distinct fresh objects
+//   6. Explicit budget / unknown-boundary fallback and cross-check vs legacy Andersen
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxSumParams    usize = 8
+	MaxSumRets      usize = 8
+	MaxSummarySites usize = 8192
+	MaxCallEdges    usize = 32768
+	MaxIndirectHint usize = 4096
+	MaxWorkWords    usize = 524288 // 4 MiB flat reusable per-function bitset scratch
+	MaxLocalVals    usize = 32768
+	MaxLocalObjs    usize = 4096
+
+	// Parameter effect flags
+	PE_Read       u8 = 1 << 0
+	PE_Write      u8 = 1 << 1
+	PE_EscGlobal  u8 = 1 << 2
+	PE_EscFiber   u8 = 1 << 3
+	PE_EscUnknown u8 = 1 << 4
+
+	// Return-slot origin flags
+	RO_FreshAlloc  u8 = 1 << 0
+	RO_ParamAlias  u8 = 1 << 1
+	RO_InteriorPtr u8 = 1 << 2
+	RO_Static      u8 = 1 << 3
+	RO_Unknown     u8 = 1 << 4
+
+	// Site escape flags (keyed by instruction index, decoupled from ir.MaxAllocs!)
+	SE_EscRet     u16 = 1 << 0
+	SE_EscParam   u16 = 1 << 1
+	SE_EscGlobal  u16 = 1 << 2
+	SE_EscFiber   u16 = 1 << 3
+	SE_EscUnknown u16 = 1 << 4
+	SE_NonLIFO    u16 = 1 << 5
+)
+
+// IndirectTarget records a resolved target edge for an indirect/interface call instruction.
+type IndirectTarget struct {
+	CallerFi u32
+	InstIdx  u32
+	CalleeFi u32
+}
+
+// FuncSummary holds the compositional transfer summary of a single function.
+type FuncSummary struct {
+	ParamEff          [MaxSumParams]u8 // PE_* flags
+	ParamRetMask      [MaxSumParams]u8 // bit r set => param p may flow into return slot r
+	ParamStoreToParam [MaxSumParams]u8 // bit q set => param p may be stored into reachable memory of param q
+	RetOrigin         [MaxSumRets]u8   // RO_* flags per return slot
+	RetFromParam      [MaxSumRets]u8   // bit p set => return slot r may alias param p
+	LocalObjCount     u16
+	WordStride        u16
+	RevisitCount      u16
+	Flags             u8 // bit 0 = HasUnknownEffect, bit 1 = MaySpawnFiber, bit 2 = BudgetExceeded, bit 3 = Converged
+	SCCSize           u16
+}
+
+func (s const *FuncSummary) Equal(o const *FuncSummary) bool {
+	if (s.Flags & 7) != (o.Flags & 7) { return false }
+	for i := usize(0); i < MaxSumParams; i++ {
+		if s.ParamEff[i] != o.ParamEff[i] || s.ParamRetMask[i] != o.ParamRetMask[i] || s.ParamStoreToParam[i] != o.ParamStoreToParam[i] {
+			return false
+		}
+	}
+	for i := usize(0); i < MaxSumRets; i++ {
+		if s.RetOrigin[i] != o.RetOrigin[i] || s.RetFromParam[i] != o.RetFromParam[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// SiteSummary records per-allocation-site escape facts independently of `ir.MaxAllocs`.
+type SiteSummary struct {
+	FuncID      u32
+	InstIdx     u32
+	AllocID     u32 // 0 if synthetic or beyond ir.MaxAllocs
+	EscapeFlags u16 // SE_* flags
+	RetSlotMask u8
+	ParamMask   u8
+}
+
+// CrossCheckReport compares compositional summaries against legacy AndersenState.
+type CrossCheckReport struct {
+	SitesChecked            u32
+	ExactAgree              u32
+	SummaryTighter          u32 // summary proved non-escape where legacy Andersen was imprecise
+	SummaryMoreConservative u32 // summary conservatively flagged escape where legacy Andersen did not
+}
+
+// SummaryState holds all reusable arenas for bottom-up SCC summary solving (BSS-friendly).
+type SummaryState struct {
+	Summaries       [ir.MaxFuncs]FuncSummary
+	Sites           [MaxSummarySites]SiteSummary
+	SiteCount       u32
+	SiteOverflow    bool
+	SCCCount        u32
+	MaxSCCSize      u32
+	MaxWordStride   u32
+	TotalRevisits   u32
+	AllConverged    bool
+	AnyBudgetHit    bool
+
+	// Optional caller-provided indirect/interface call targets (e.g. from Go type/RTA info)
+	IndirectHints   [MaxIndirectHint]IndirectTarget
+	IndirectCount   u32
+	IndirectKnown   [ir.MaxInsts]bool // true if InstIdx has complete target list in IndirectHints
+
+	// CSR Call Graph & Iterative Tarjan SCC work arrays
+	EdgeHead        [ir.MaxFuncs]i32
+	EdgeTo          [MaxCallEdges]u32
+	EdgeNext        [MaxCallEdges]i32
+	EdgeCount       u32
+	FuncSCC         [ir.MaxFuncs]u32
+	SCCStart        [ir.MaxFuncs]u32
+	SCCLen          [ir.MaxFuncs]u32
+	SCCMembers      [ir.MaxFuncs]u32
+	HasSelfRec      [ir.MaxFuncs]bool
+
+	// Reusable per-function adaptive bitset workspace (no global AllocCount ceiling!)
+	WorkBits        [MaxWorkWords]u64
+	ValToLocal      [ir.MaxVals]i32   // ValueID -> compact local index [0..localValCnt), -1 if unset (reset per func!)
+	LocalToVal      [MaxLocalVals]u32 // compact local index -> ValueID (for O(localValCnt) cleanup!)
+	InstToObj       [MaxLocalVals]u32 // compact local value index -> localObj ID
+	LocalSiteIdx    [MaxLocalObjs]i32 // localObj -> index in Sites (-1 if param/fresh/special)
+	LocalObjKind    [MaxLocalObjs]u8  // 1=param, 2=localAlloc, 3=callFresh, 4=global, 5=static, 6=unknown
+	LocalObjParam   [MaxLocalObjs]u8  // param index if kind==1
+	LocalObjEsc     [MaxLocalObjs]u16 // SE_* flags for this local object
+	LocalObjRetM    [MaxLocalObjs]u8
+	LocalObjParM    [MaxLocalObjs]u8
+	LocalObjInter   [MaxLocalObjs]bool // true if derived via interior pointer (FieldAddr/IndexAddr)
+	ValIsInterior   [MaxLocalVals]bool
+	ValIsGlobAddr   [MaxLocalVals]bool
+	ValRetCallSite  [MaxLocalVals]i32 // localVal -> local call index (-1 if none)
+}
+
+func (st *SummaryState) Reset(m const *ir.Module) {
+	st.SiteCount = 0
+	st.SiteOverflow = false
+	st.SCCCount = 0
+	st.MaxSCCSize = 0
+	st.MaxWordStride = 0
+	st.TotalRevisits = 0
+	st.AllConverged = true
+	st.AnyBudgetHit = false
+	st.EdgeCount = 0
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		st.Summaries[fi] = FuncSummary{}
+		st.EdgeHead[fi] = -1
+		st.FuncSCC[fi] = 0
+		st.HasSelfRec[fi] = false
+	}
+	for v := u32(0); v < m.ValCount && usize(v) < ir.MaxVals; v++ {
+		st.ValToLocal[v] = -1
+	}
+}
+
+func (st *SummaryState) ClearIndirectHints(m const *ir.Module) {
+	st.IndirectCount = 0
+	for i := u32(0); i < m.InstCount && usize(i) < ir.MaxInsts; i++ {
+		st.IndirectKnown[i] = false
+	}
+}
+
+func (st *SummaryState) AddIndirectTarget(callerFi u32, instIdx u32, calleeFi u32) {
+	if usize(st.IndirectCount) < MaxIndirectHint {
+		st.IndirectHints[st.IndirectCount] = IndirectTarget{CallerFi: callerFi, InstIdx: instIdx, CalleeFi: calleeFi}
+		st.IndirectCount++
+	}
+	if usize(instIdx) < ir.MaxInsts {
+		st.IndirectKnown[instIdx] = true
+	}
+}
+
+func (st *SummaryState) addEdge(from u32, to u32) {
+	if usize(from) >= ir.MaxFuncs || usize(to) >= ir.MaxFuncs || usize(st.EdgeCount) >= MaxCallEdges {
+		return
+	}
+	if from == to {
+		st.HasSelfRec[from] = true
+	}
+	// Deduplicate direct edges from `from`
+	for e := st.EdgeHead[from]; e >= 0; e = st.EdgeNext[usize(e)] {
+		if st.EdgeTo[usize(e)] == to { return }
+	}
+	idx := st.EdgeCount
+	st.EdgeCount++
+	st.EdgeTo[usize(idx)] = to
+	st.EdgeNext[usize(idx)] = st.EdgeHead[from]
+	st.EdgeHead[from] = i32(idx)
+}
+
+func setConservativeTopSummary(sum *FuncSummary, paramCnt u32) {
+	sum.Flags |= 1 | 4 // HasUnknownEffect | BudgetExceeded
+	limP := usize(paramCnt)
+	if limP > MaxSumParams { limP = MaxSumParams }
+	for p := usize(0); p < limP; p++ {
+		sum.ParamEff[p] |= PE_Read | PE_Write | PE_EscGlobal | PE_EscUnknown
+		sum.ParamRetMask[p] = 0xFF
+		sum.ParamStoreToParam[p] = 0xFF
+	}
+	for r := usize(0); r < MaxSumRets; r++ {
+		sum.RetOrigin[r] |= RO_Unknown | RO_ParamAlias | RO_FreshAlloc
+		sum.RetFromParam[r] = 0xFF
+	}
+}
+
+// buildCallGraphAndSCC constructs direct + indirect edges and runs iterative Tarjan SCC
+// producing SCCs in strict reverse-topological order (callees before callers!).
+func buildCallGraphAndSCC(m const *ir.Module, st *SummaryState) {
+	nF := m.FuncCount
+	if usize(nF) > ir.MaxFuncs { nF = u32(ir.MaxFuncs) }
+
+	for fi := u32(0); fi < nF; fi++ {
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && ins.A < nF {
+					st.addEdge(fi, ins.A)
+				}
+			}
+		}
+	}
+	for hi := u32(0); hi < st.IndirectCount && usize(hi) < MaxIndirectHint; hi++ {
+		h := st.IndirectHints[hi]
+		if h.CallerFi < nF && h.CalleeFi < nF {
+			st.addEdge(h.CallerFi, h.CalleeFi)
+		}
+	}
+
+	// Iterative Tarjan SCC
+	var index [ir.MaxFuncs]u32
+	var lowlink [ir.MaxFuncs]u32
+	var onStack [ir.MaxFuncs]bool
+	var tStack [ir.MaxFuncs]u32
+	var callNode [ir.MaxFuncs]u32
+	var callEdge [ir.MaxFuncs]i32
+	tTop := usize(0)
+	curIdx := u32(1)
+	memPos := u32(0)
+
+	for root := u32(0); root < nF; root++ {
+		if index[root] != 0 { continue }
+		cTop := usize(0)
+		index[root] = curIdx
+		lowlink[root] = curIdx
+		curIdx++
+		tStack[tTop] = root; tTop++
+		onStack[root] = true
+		callNode[cTop] = root
+		callEdge[cTop] = st.EdgeHead[root]
+		cTop++
+
+		for step := u32(0); step < u32(ir.MaxFuncs*4+MaxCallEdges*2) && cTop > 0; step++ {
+			v := callNode[cTop-1]
+			e := callEdge[cTop-1]
+			if e >= 0 {
+				callEdge[cTop-1] = st.EdgeNext[usize(e)]
+				w := st.EdgeTo[usize(e)]
+				if index[w] == 0 {
+					index[w] = curIdx
+					lowlink[w] = curIdx
+					curIdx++
+					if tTop < ir.MaxFuncs { tStack[tTop] = w; tTop++ }
+					onStack[w] = true
+					if cTop < ir.MaxFuncs {
+						callNode[cTop] = w
+						callEdge[cTop] = st.EdgeHead[w]
+						cTop++
+					}
+				} else if onStack[w] {
+					if index[w] < lowlink[v] { lowlink[v] = index[w] }
+				}
+			} else {
+				cTop--
+				if cTop > 0 {
+					parent := callNode[cTop-1]
+					if lowlink[v] < lowlink[parent] { lowlink[parent] = lowlink[v] }
+				}
+				if lowlink[v] == index[v] {
+					sccID := st.SCCCount
+					st.SCCStart[sccID] = memPos
+					cnt := u32(0)
+					for popStep := usize(0); popStep < ir.MaxFuncs && tTop > 0; popStep++ {
+						tTop--
+						w := tStack[tTop]
+						onStack[w] = false
+						st.FuncSCC[w] = sccID
+						if usize(memPos) < ir.MaxFuncs {
+							st.SCCMembers[memPos] = w
+							memPos++
+						}
+						cnt++
+						if w == v { break }
+					}
+					st.SCCLen[sccID] = cnt
+					if cnt > st.MaxSCCSize { st.MaxSCCSize = cnt }
+					st.SCCCount++
+				}
+			}
+		}
+	}
+}
+
+// Bitset helpers over st.WorkBits with dynamic per-function `stride` words!
+func wbSet(bits []u64, base usize, bit u32) bool {
+	wi := base + usize(bit>>6)
+	m := u64(1) << u64(bit&63)
+	if (bits[wi] & m) != 0 { return false }
+	bits[wi] |= m
+	return true
+}
+
+func wbUnion(bits []u64, dstBase usize, srcBase usize, stride usize) bool {
+	changed := false
+	for w := usize(0); w < stride; w++ {
+		nw := bits[dstBase+w] | bits[srcBase+w]
+		if nw != bits[dstBase+w] {
+			bits[dstBase+w] = nw
+			changed = true
+		}
+	}
+	return changed
+}
+
+// analyzeFuncSummary runs the adaptive local points-to + effect summary for ONE function `fi`.
+// Returns true if `st.Summaries[fi]` changed relative to its previous value.
+func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSites bool) bool {
+	fn := m.Funcs[fi]
+	oldSum := st.Summaries[fi]
+	var cur FuncSummary
+	cur.SCCSize = u16(st.SCCLen[st.FuncSCC[fi]])
+	cur.RevisitCount = oldSum.RevisitCount + 1
+	st.TotalRevisits++
+
+	if fn.BlockCount == 0 {
+		// External / declaration-only function: sound conservative summary
+		setConservativeTopSummary(&cur, fn.ParamCount)
+		cur.Flags |= 8 // Converged (as conservative top)
+		st.Summaries[fi] = cur
+		return !oldSum.Equal(&cur)
+	}
+
+	// 1. Assign compact local value indices [0..localValCnt) for `fi` (O(insts_in_fi), handles non-contiguous ValueIDs like InitFunc!)
+	localValCnt := usize(0)
+	budgetHit := false
+	internLocalVal := func(v u32) i32 {
+		if v == 0 || usize(v) >= ir.MaxVals { return -1 }
+		if lv := st.ValToLocal[v]; lv >= 0 { return lv }
+		if localValCnt >= MaxLocalVals { budgetHit = true; return -1 }
+		lv := i32(localValCnt)
+		st.ValToLocal[v] = lv
+		st.LocalToVal[localValCnt] = v
+		localValCnt++
+		return lv
+	}
+	for p := u32(0); p < fn.ParamCount; p++ {
+		_ = internLocalVal(m.ParamVals[fn.ParamStart+p])
+	}
+	for rel := u32(0); rel < fn.BlockCount && !budgetHit; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			d := m.Insts[blk.InstStart+ii].Dst
+			if d > 0 { _ = internLocalVal(d) }
+		}
+	}
+	valSpan := localValCnt
+
+	// 2. Enumerate local objects ONLY for `fi` (completely independent of other functions!)
+	//    Obj 0 = LocGlobal, Obj 1 = LocStatic, Obj 2 = LocUnknown
+	//    Obj 3..3+P-1 = ParamLoc(0..P-1)
+	//    Next = local allocation instructions in `fi`
+	//    Next = call-site fresh-return objects in `fi`
+	const (
+		ObjGlobal  u32 = 0
+		ObjStatic  u32 = 1
+		ObjUnknown u32 = 2
+		ObjFirstP  u32 = 3
+	)
+	pCnt := fn.ParamCount
+	if usize(pCnt) > MaxSumParams { pCnt = u32(MaxSumParams) }
+	objCnt := ObjFirstP + pCnt
+	st.LocalObjKind[ObjGlobal] = 4; st.LocalSiteIdx[ObjGlobal] = -1
+	st.LocalObjKind[ObjStatic] = 5; st.LocalSiteIdx[ObjStatic] = -1
+	st.LocalObjKind[ObjUnknown] = 6; st.LocalSiteIdx[ObjUnknown] = -1
+	for p := u32(0); p < pCnt; p++ {
+		oid := ObjFirstP + p
+		st.LocalObjKind[oid] = 1
+		st.LocalObjParam[oid] = u8(p)
+		st.LocalSiteIdx[oid] = -1
+		st.LocalObjEsc[oid] = 0
+		st.LocalObjRetM[oid] = 0
+		st.LocalObjParM[oid] = 0
+		st.LocalObjInter[oid] = false
+	}
+
+	cleanupLocalVals := func() {
+		for k := usize(0); k < localValCnt; k++ {
+			st.ValToLocal[st.LocalToVal[k]] = -1
+		}
+	}
+
+	// Scan instructions to assign local object IDs for allocs and calls
+	if budgetHit {
+		cleanupLocalVals()
+		setConservativeTopSummary(&cur, fn.ParamCount)
+		st.AnyBudgetHit = true
+		st.Summaries[fi] = cur
+		return !oldSum.Equal(&cur)
+	}
+	for i := usize(0); i < valSpan; i++ {
+		st.InstToObj[i] = 0
+		st.ValIsInterior[i] = false
+		st.ValIsGlobAddr[i] = false
+		st.ValRetCallSite[i] = -1
+	}
+
+	for rel := u32(0); rel < fn.BlockCount && !budgetHit; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			op := ins.Op
+			if ins.Dst == 0 || usize(ins.Dst) >= ir.MaxVals { continue }
+			dlv := st.ValToLocal[ins.Dst]
+			if dlv < 0 { continue }
+			if op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionAlloc {
+				if usize(objCnt) >= MaxLocalObjs {
+					budgetHit = true; break
+				}
+				oid := objCnt
+				objCnt++
+				st.LocalObjKind[oid] = 2
+				st.LocalObjEsc[oid] = 0
+				st.LocalObjRetM[oid] = 0
+				st.LocalObjParM[oid] = 0
+				st.LocalObjInter[oid] = false
+				st.LocalSiteIdx[oid] = -1
+				if recordSites {
+					if usize(st.SiteCount) < MaxSummarySites {
+						sIdx := st.SiteCount
+						st.SiteCount++
+						var aid u32 = 0
+						if op == ir.OpAlloca || op == ir.OpAllocLinear { aid = ins.A } else { aid = ins.C }
+						st.Sites[sIdx] = SiteSummary{FuncID: fi, InstIdx: idx, AllocID: aid}
+						st.LocalSiteIdx[oid] = i32(sIdx)
+					} else {
+						st.SiteOverflow = true
+					}
+				}
+				st.InstToObj[usize(dlv)] = oid
+			} else if op == ir.OpCall || op == ir.OpCallIndirect {
+				if usize(objCnt) >= MaxLocalObjs {
+					budgetHit = true; break
+				}
+				oid := objCnt
+				objCnt++
+				st.LocalObjKind[oid] = 3
+				st.LocalObjEsc[oid] = 0
+				st.LocalObjRetM[oid] = 0
+				st.LocalObjParM[oid] = 0
+				st.LocalObjInter[oid] = false
+				st.LocalSiteIdx[oid] = -1
+				st.InstToObj[usize(dlv)] = oid
+				st.ValRetCallSite[usize(dlv)] = i32(idx)
+			}
+		}
+	}
+
+	stride := usize((objCnt + 63) / 64)
+	if stride == 0 { stride = 1 }
+	valWords := valSpan * stride
+	fieldWords := usize(objCnt) * stride
+	if budgetHit || valWords+fieldWords > MaxWorkWords {
+		cleanupLocalVals()
+		setConservativeTopSummary(&cur, fn.ParamCount)
+		cur.LocalObjCount = u16(objCnt)
+		cur.WordStride = u16(stride)
+		st.AnyBudgetHit = true
+		st.Summaries[fi] = cur
+		return !oldSum.Equal(&cur)
+	}
+
+	cur.LocalObjCount = u16(objCnt)
+	cur.WordStride = u16(stride)
+	if u32(stride) > st.MaxWordStride { st.MaxWordStride = u32(stride) }
+
+	// Zero only the exact slice of WorkBits needed by THIS function!
+	totWords := valWords + fieldWords
+	for w := usize(0); w < totWords; w++ {
+		st.WorkBits[w] = 0
+	}
+	fieldOff := valWords
+
+	localIdx := func(v u32) (usize, bool) {
+		if v == 0 || usize(v) >= ir.MaxVals { return 0, false }
+		lv := st.ValToLocal[v]
+		if lv < 0 { return 0, false }
+		return usize(lv), true
+	}
+	valBase := func(v u32) (usize, bool) {
+		lv, ok := localIdx(v)
+		if !ok { return 0, false }
+		return lv * stride, true
+	}
+	fldBase := func(o u32) usize {
+		return fieldOff + usize(o)*stride
+	}
+
+	// Seed parameters and local allocations/globals/constants
+	for p := u32(0); p < pCnt; p++ {
+		pv := m.ParamVals[fn.ParamStart+p]
+		if vb, ok := valBase(pv); ok {
+			_ = wbSet(st.WorkBits[:], vb, ObjFirstP+p)
+		}
+	}
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			op := ins.Op
+			lv, okD := localIdx(ins.Dst)
+			if !okD { continue }
+			vb := lv * stride
+			if op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionAlloc {
+				if oid := st.InstToObj[lv]; oid > 0 {
+					_ = wbSet(st.WorkBits[:], vb, oid)
+				}
+			} else if op == ir.OpAddrGlobal {
+				_ = wbSet(st.WorkBits[:], vb, ObjGlobal)
+				_ = wbSet(st.WorkBits[:], vb, ObjStatic)
+				st.ValIsGlobAddr[lv] = true
+			} else if op == ir.OpConstBytes || op == ir.OpFuncAddr {
+				_ = wbSet(st.WorkBits[:], vb, ObjStatic)
+			}
+		}
+	}
+
+	// Helper: propagate local field closure from a value bitset into a destination bitset or escape flags
+	markEscFromVal := func(v u32, escFlag u16, retSlot u8, dstParam u8, isRet bool, isPar bool) bool {
+		vb, ok := valBase(v)
+		if !ok { return false }
+		ch := false
+		for w := usize(0); w < stride; w++ {
+			bits := st.WorkBits[vb+w]
+			for step := u32(0); step < 64 && bits != 0; step++ {
+				o := u32(w<<6) + Ctz64(bits)
+				bits &= bits - 1
+				if o >= objCnt { break }
+				if (st.LocalObjEsc[o] & escFlag) != escFlag {
+					st.LocalObjEsc[o] |= escFlag; ch = true
+				}
+				if isRet && usize(retSlot) < MaxSumRets {
+					rm := u8(1) << retSlot
+					if (st.LocalObjRetM[o] & rm) == 0 { st.LocalObjRetM[o] |= rm; ch = true }
+				}
+				if isPar && usize(dstParam) < MaxSumParams {
+					pm := u8(1) << dstParam
+					if (st.LocalObjParM[o] & pm) == 0 { st.LocalObjParM[o] |= pm; ch = true }
+				}
+			}
+		}
+		return ch
+	}
+
+	// 3. Intra-procedural fixed-point with compositional callee summary application!
+	converged := false
+	for iter := u32(0); iter < 32; iter++ {
+		changed := false
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				op := ins.Op
+
+				if op == ir.OpCopy || op == ir.OpCast || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatData || op == ir.OpFieldAddr || op == ir.OpIndexAddr {
+					db, okD := valBase(ins.Dst)
+					ab, okA := valBase(ins.A)
+					if okD && okA {
+						if wbUnion(st.WorkBits[:], db, ab, stride) { changed = true }
+						dlv, _ := localIdx(ins.Dst)
+						alv, _ := localIdx(ins.A)
+						if st.ValIsGlobAddr[alv] && !st.ValIsGlobAddr[dlv] { st.ValIsGlobAddr[dlv] = true; changed = true }
+						if (op == ir.OpFieldAddr || op == ir.OpIndexAddr || st.ValIsInterior[alv]) && !st.ValIsInterior[dlv] {
+							st.ValIsInterior[dlv] = true; changed = true
+						}
+					}
+				} else if op == ir.OpFatMake {
+					db, okD := valBase(ins.Dst)
+					if okD {
+						if ab, okA := valBase(ins.A); okA {
+							if wbUnion(st.WorkBits[:], db, ab, stride) { changed = true }
+							alv, _ := localIdx(ins.A)
+							dlv, _ := localIdx(ins.Dst)
+							if st.ValIsInterior[alv] && !st.ValIsInterior[dlv] {
+								st.ValIsInterior[dlv] = true; changed = true
+							}
+						}
+						if bb, okB := valBase(ins.B); okB {
+							if wbUnion(st.WorkBits[:], db, bb, stride) { changed = true }
+						}
+					}
+				} else if op == ir.OpSelect {
+					db, okD := valBase(ins.Dst)
+					if okD {
+						if bb, okB := valBase(ins.B); okB {
+							if wbUnion(st.WorkBits[:], db, bb, stride) { changed = true }
+						}
+						if cb, okC := valBase(ins.C); okC {
+							if wbUnion(st.WorkBits[:], db, cb, stride) { changed = true }
+						}
+					}
+				} else if op == ir.OpExtractField {
+					db, okD := valBase(ins.Dst)
+					ab, okA := valBase(ins.A)
+					if okD && okA {
+						alv, _ := localIdx(ins.A)
+						dlv, _ := localIdx(ins.Dst)
+						if cIdx := st.ValRetCallSite[alv]; cIdx >= 0 && u32(cIdx) < m.InstCount {
+							cins := m.Insts[u32(cIdx)]
+							slot := ins.B
+							if cins.Op == ir.OpCall && cins.A < m.FuncCount && usize(slot) < MaxSumRets {
+								cs := st.Summaries[cins.A]
+								if (cs.RetOrigin[slot] & RO_FreshAlloc) != 0 {
+									if oid := st.InstToObj[alv]; oid > 0 && wbSet(st.WorkBits[:], db, oid) { changed = true }
+								}
+								if (cs.RetOrigin[slot] & RO_Static) != 0 {
+									if wbSet(st.WorkBits[:], db, ObjStatic) { changed = true }
+								}
+								if (cs.RetOrigin[slot] & RO_Unknown) != 0 {
+									if wbSet(st.WorkBits[:], db, ObjUnknown) { changed = true }
+								}
+								if (cs.RetOrigin[slot] & RO_InteriorPtr) != 0 && !st.ValIsInterior[dlv] {
+									st.ValIsInterior[dlv] = true; changed = true
+								}
+								for ap := u32(0); ap < cins.C && usize(ap) < MaxSumParams; ap++ {
+									if (cs.RetFromParam[slot] & (u8(1) << ap)) != 0 {
+										if argB, okArg := valBase(m.Args[cins.B+ap]); okArg {
+											if wbUnion(st.WorkBits[:], db, argB, stride) { changed = true }
+										}
+									}
+								}
+							} else {
+								if wbUnion(st.WorkBits[:], db, ab, stride) { changed = true }
+							}
+						} else {
+							if wbUnion(st.WorkBits[:], db, ab, stride) { changed = true }
+						}
+					}
+				} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
+					db, okD := valBase(ins.Dst)
+					ab, okA := valBase(ins.A)
+					if okA {
+						// Mark param read effect
+						for w := usize(0); w < stride; w++ {
+							bits := st.WorkBits[ab+w]
+							for step := u32(0); step < 64 && bits != 0; step++ {
+								o := u32(w<<6) + Ctz64(bits)
+								bits &= bits - 1
+								if o >= objCnt { break }
+								if st.LocalObjKind[o] == 1 {
+									p := usize(st.LocalObjParam[o])
+									if (cur.ParamEff[p] & PE_Read) == 0 { cur.ParamEff[p] |= PE_Read; changed = true }
+								}
+								if okD {
+									if o == ObjGlobal {
+										if wbSet(st.WorkBits[:], db, ObjGlobal) { changed = true }
+									} else if o == ObjUnknown {
+										if wbSet(st.WorkBits[:], db, ObjUnknown) { changed = true }
+									} else if st.LocalObjKind[o] == 1 {
+										// Reading through a param yields values reachable from that param (and unknown external memory)
+										if wbUnion(st.WorkBits[:], db, fldBase(o), stride) { changed = true }
+										if wbSet(st.WorkBits[:], db, o) { changed = true }
+									} else {
+										if wbUnion(st.WorkBits[:], db, fldBase(o), stride) { changed = true }
+									}
+								}
+							}
+						}
+					}
+				} else if op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg {
+					srcV := ins.B
+					if op == ir.OpCmpXchg { srcV = ins.C }
+					ab, okA := valBase(ins.A)
+					sb, okS := valBase(srcV)
+					if okA {
+						for w := usize(0); w < stride; w++ {
+							bits := st.WorkBits[ab+w]
+							for step := u32(0); step < 64 && bits != 0; step++ {
+								o := u32(w<<6) + Ctz64(bits)
+								bits &= bits - 1
+								if o >= objCnt { break }
+								if st.LocalObjKind[o] == 1 {
+									p := usize(st.LocalObjParam[o])
+									if (cur.ParamEff[p] & PE_Write) == 0 { cur.ParamEff[p] |= PE_Write; changed = true }
+								}
+								if okS {
+									if o == ObjGlobal {
+										if markEscFromVal(srcV, SE_EscGlobal|SE_NonLIFO, 0, 0, false, false) { changed = true }
+									} else if o == ObjUnknown {
+										if markEscFromVal(srcV, SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
+									} else {
+										if wbUnion(st.WorkBits[:], fldBase(o), sb, stride) { changed = true }
+										if st.LocalObjKind[o] == 1 {
+											if markEscFromVal(srcV, SE_EscParam|SE_NonLIFO, 0, st.LocalObjParam[o], false, true) { changed = true }
+										}
+									}
+								}
+							}
+						}
+					}
+				} else if op == ir.OpContStart {
+					cur.Flags |= 2 // MaySpawnFiber
+					if ins.Aux == 1 {
+						if markEscFromVal(ins.A, SE_EscFiber|SE_NonLIFO, 0, 0, false, false) { changed = true }
+						if markEscFromVal(ins.C, SE_EscFiber|SE_NonLIFO, 0, 0, false, false) { changed = true }
+					} else if ins.B != 0 {
+						if markEscFromVal(ins.B, SE_EscFiber|SE_NonLIFO, 0, 0, false, false) { changed = true }
+					}
+				} else if op == ir.OpCall || op == ir.OpCallIndirect {
+					// Resolve target list (1 direct target, or N indirect targets from IndirectHints)
+					var targets [32]u32
+					tCnt := usize(0)
+					unknownTarget := false
+					if op == ir.OpCall {
+						if ins.A < m.FuncCount {
+							targets[0] = ins.A; tCnt = 1
+						} else {
+							unknownTarget = true
+						}
+					} else {
+						if usize(idx) < ir.MaxInsts && st.IndirectKnown[idx] {
+							for hi := u32(0); hi < st.IndirectCount && usize(hi) < MaxIndirectHint; hi++ {
+								h := st.IndirectHints[hi]
+								if h.InstIdx == idx && h.CalleeFi < m.FuncCount && tCnt < 32 {
+									targets[tCnt] = h.CalleeFi
+									tCnt++
+								}
+							}
+							if tCnt == 0 { unknownTarget = true }
+						} else {
+							unknownTarget = true
+						}
+					}
+
+					db, okD := valBase(ins.Dst)
+					if unknownTarget {
+						cur.Flags |= 1 // HasUnknownEffect
+						for ap := u32(0); ap < ins.C && ins.B+ap < m.ArgCount; ap++ {
+							if markEscFromVal(m.Args[ins.B+ap], SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
+						}
+						if okD && wbSet(st.WorkBits[:], db, ObjUnknown) { changed = true }
+					} else {
+						for ti := usize(0); ti < tCnt; ti++ {
+							cs := st.Summaries[targets[ti]]
+							if (cs.Flags & 1) != 0 && (cur.Flags & 1) == 0 { cur.Flags |= 1; changed = true }
+							if (cs.Flags & 2) != 0 && (cur.Flags & 2) == 0 { cur.Flags |= 2; changed = true }
+
+							// Apply per-parameter effects at THIS specific call site!
+							for ap := u32(0); ap < ins.C && usize(ap) < MaxSumParams && ins.B+ap < m.ArgCount; ap++ {
+								av := m.Args[ins.B+ap]
+								pe := cs.ParamEff[ap]
+								if (pe & PE_EscGlobal) != 0 {
+									if markEscFromVal(av, SE_EscGlobal|SE_NonLIFO, 0, 0, false, false) { changed = true }
+								}
+								if (pe & PE_EscFiber) != 0 {
+									if markEscFromVal(av, SE_EscFiber|SE_NonLIFO, 0, 0, false, false) { changed = true }
+								}
+								if (pe & PE_EscUnknown) != 0 {
+									if markEscFromVal(av, SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
+								}
+								// Propagate param read/write effects if `av` aliases a caller param
+								if ab, okA := valBase(av); okA && (pe&(PE_Read|PE_Write)) != 0 {
+									for w := usize(0); w < stride; w++ {
+										bits := st.WorkBits[ab+w]
+										for step := u32(0); step < 64 && bits != 0; step++ {
+											o := u32(w<<6) + Ctz64(bits)
+											bits &= bits - 1
+											if o >= objCnt { break }
+											if st.LocalObjKind[o] == 1 {
+												cp := usize(st.LocalObjParam[o])
+												if (cur.ParamEff[cp] & (pe & (PE_Read | PE_Write))) != (pe & (PE_Read | PE_Write)) {
+													cur.ParamEff[cp] |= (pe & (PE_Read | PE_Write))
+													changed = true
+												}
+											}
+										}
+									}
+								}
+								// ParamStoreToParam: arg `ap` stored into reachable memory of arg `aq`!
+								stm := cs.ParamStoreToParam[ap]
+								if stm != 0 {
+									if abSrc, okSrc := valBase(av); okSrc {
+										for aq := u32(0); aq < ins.C && usize(aq) < MaxSumParams && ins.B+aq < m.ArgCount; aq++ {
+											if (stm & (u8(1) << aq)) == 0 { continue }
+											if abDst, okDst := valBase(m.Args[ins.B+aq]); okDst {
+												for w := usize(0); w < stride; w++ {
+													bits := st.WorkBits[abDst+w]
+													for step := u32(0); step < 64 && bits != 0; step++ {
+														o := u32(w<<6) + Ctz64(bits)
+														bits &= bits - 1
+														if o >= objCnt { break }
+														if o == ObjGlobal {
+															if markEscFromVal(av, SE_EscGlobal|SE_NonLIFO, 0, 0, false, false) { changed = true }
+														} else if o == ObjUnknown {
+															if markEscFromVal(av, SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
+														} else {
+															if wbUnion(st.WorkBits[:], fldBase(o), abSrc, stride) { changed = true }
+															if st.LocalObjKind[o] == 1 {
+																if markEscFromVal(av, SE_EscParam|SE_NonLIFO, 0, st.LocalObjParam[o], false, true) { changed = true }
+															}
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+
+							// Apply return slot 0 origin to `ins.Dst` (multi-return slots > 0 handled at OpExtractField!)
+							if okD {
+								dlv, _ := localIdx(ins.Dst)
+								ro0 := cs.RetOrigin[0]
+								if (ro0 & RO_FreshAlloc) != 0 {
+									if oid := st.InstToObj[dlv]; oid > 0 && wbSet(st.WorkBits[:], db, oid) { changed = true }
+								}
+								if (ro0 & RO_Static) != 0 {
+									if wbSet(st.WorkBits[:], db, ObjStatic) { changed = true }
+								}
+								if (ro0 & RO_Unknown) != 0 {
+									if wbSet(st.WorkBits[:], db, ObjUnknown) { changed = true }
+								}
+								if (ro0 & RO_InteriorPtr) != 0 && !st.ValIsInterior[dlv] {
+									st.ValIsInterior[dlv] = true; changed = true
+								}
+								for ap := u32(0); ap < ins.C && usize(ap) < MaxSumParams && ins.B+ap < m.ArgCount; ap++ {
+									if (cs.RetFromParam[0] & (u8(1) << ap)) != 0 {
+										if argB, okArg := valBase(m.Args[ins.B+ap]); okArg {
+											if wbUnion(st.WorkBits[:], db, argB, stride) { changed = true }
+										}
+									}
+								}
+							}
+						}
+					}
+				} else if op == ir.OpReturn {
+					if ins.Aux == 1 && ins.A != 0 {
+						if markEscFromVal(ins.A, SE_EscRet, 0, 0, true, false) { changed = true }
+						if alv, okA := localIdx(ins.A); okA && st.ValIsInterior[alv] {
+							if (cur.RetOrigin[0] & RO_InteriorPtr) == 0 { cur.RetOrigin[0] |= RO_InteriorPtr; changed = true }
+						}
+					} else if ins.Aux >= 2 {
+						for r := u32(0); r < ins.B && usize(r) < MaxSumRets && ins.A+r < m.ArgCount; r++ {
+							rv := m.Args[ins.A+r]
+							if markEscFromVal(rv, SE_EscRet, u8(r), 0, true, false) { changed = true }
+							if rlv, okR := localIdx(rv); okR && st.ValIsInterior[rlv] {
+								if (cur.RetOrigin[r] & RO_InteriorPtr) == 0 { cur.RetOrigin[r] |= RO_InteriorPtr; changed = true }
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Transitive escape propagation through local FieldPts: if object `o` escapes, everything stored in `o`'s fields escapes too!
+		for o := u32(3); o < objCnt; o++ {
+			ef := st.LocalObjEsc[o]
+			rm := st.LocalObjRetM[o]
+			pm := st.LocalObjParM[o]
+			if ef == 0 && rm == 0 && pm == 0 { continue }
+			fb := fldBase(o)
+			for w := usize(0); w < stride; w++ {
+				bits := st.WorkBits[fb+w]
+				for step := u32(0); step < 64 && bits != 0; step++ {
+					chObj := u32(w<<6) + Ctz64(bits)
+					bits &= bits - 1
+					if chObj >= objCnt { break }
+					if (st.LocalObjEsc[chObj] & ef) != ef { st.LocalObjEsc[chObj] |= ef; changed = true }
+					if (st.LocalObjRetM[chObj] & rm) != rm { st.LocalObjRetM[chObj] |= rm; changed = true }
+					if (st.LocalObjParM[chObj] & pm) != pm { st.LocalObjParM[chObj] |= pm; changed = true }
+				}
+			}
+		}
+
+		if !changed {
+			converged = true
+			break
+		}
+	}
+
+	if !converged {
+		setConservativeTopSummary(&cur, fn.ParamCount)
+		st.AnyBudgetHit = true
+		st.AllConverged = false
+	} else {
+		cur.Flags |= 8 // Converged
+		// Extract final FuncSummary from local object escape results!
+		for o := u32(0); o < objCnt; o++ {
+			k := st.LocalObjKind[o]
+			ef := st.LocalObjEsc[o]
+			rm := st.LocalObjRetM[o]
+			pm := st.LocalObjParM[o]
+			if k == 1 {
+				p := usize(st.LocalObjParam[o])
+				if (ef & SE_EscGlobal) != 0 { cur.ParamEff[p] |= PE_EscGlobal }
+				if (ef & SE_EscFiber) != 0 { cur.ParamEff[p] |= PE_EscFiber }
+				if (ef & SE_EscUnknown) != 0 { cur.ParamEff[p] |= PE_EscUnknown }
+				cur.ParamRetMask[p] |= rm
+				cur.ParamStoreToParam[p] |= pm
+				for r := usize(0); r < MaxSumRets; r++ {
+					if (rm & (u8(1) << u8(r))) != 0 {
+						cur.RetOrigin[r] |= RO_ParamAlias
+						cur.RetFromParam[r] |= u8(1) << u8(p)
+					}
+				}
+			} else if k == 2 || k == 3 {
+				for r := usize(0); r < MaxSumRets; r++ {
+					if (rm & (u8(1) << u8(r))) != 0 {
+						cur.RetOrigin[r] |= RO_FreshAlloc
+					}
+				}
+				if recordSites {
+					if si := st.LocalSiteIdx[o]; si >= 0 && u32(si) < st.SiteCount {
+						st.Sites[u32(si)].EscapeFlags = ef
+						st.Sites[u32(si)].RetSlotMask = rm
+						st.Sites[u32(si)].ParamMask = pm
+					}
+				}
+			} else if k == 5 {
+				for r := usize(0); r < MaxSumRets; r++ {
+					if (rm & (u8(1) << u8(r))) != 0 { cur.RetOrigin[r] |= RO_Static }
+				}
+			} else if k == 6 {
+				for r := usize(0); r < MaxSumRets; r++ {
+					if (rm & (u8(1) << u8(r))) != 0 { cur.RetOrigin[r] |= RO_Unknown }
+				}
+			}
+		}
+	}
+
+	cleanupLocalVals()
+	st.Summaries[fi] = cur
+	return !oldSum.Equal(&cur)
+}
+
+// SolveSummaries computes compositional bottom-up SCC function summaries across `m`.
+// Processes callees strictly before callers; iterates cyclic SCCs until fixed point
+// (with bounded budget falling back to sound conservative top).
+func SolveSummaries(m const *ir.Module, st *SummaryState) {
+	st.Reset(m)
+	buildCallGraphAndSCC(m, st)
+
+	// Tarjan emits SCCs in exact reverse-topological order (callees first, callers last)!
+	for scc := u32(0); scc < st.SCCCount; scc++ {
+		start := st.SCCStart[scc]
+		cnt := st.SCCLen[scc]
+		isCyclic := cnt > 1 || (cnt == 1 && st.HasSelfRec[st.SCCMembers[start]])
+
+		if !isCyclic {
+			fi := st.SCCMembers[start]
+			_ = analyzeFuncSummary(m, st, fi, true)
+		} else {
+			sccConv := false
+			for iter := u32(0); iter < 16; iter++ {
+				changed := false
+				for k := u32(0); k < cnt; k++ {
+					fi := st.SCCMembers[start+k]
+					if analyzeFuncSummary(m, st, fi, false) {
+						changed = true
+					}
+				}
+				if !changed {
+					sccConv = true
+					break
+				}
+			}
+			if !sccConv {
+				st.AnyBudgetHit = true
+				st.AllConverged = false
+				for k := u32(0); k < cnt; k++ {
+					fi := st.SCCMembers[start+k]
+					setConservativeTopSummary(&st.Summaries[fi], m.Funcs[fi].ParamCount)
+				}
+			}
+			// Final pass to record exact converged SiteSummary entries for the SCC!
+			for k := u32(0); k < cnt; k++ {
+				fi := st.SCCMembers[start+k]
+				_ = analyzeFuncSummary(m, st, fi, true)
+			}
+		}
+	}
+}
+
+// CrossCheckSummariesVsAndersen compares the new compositional SCC summary verdicts against
+// the legacy whole-program AndersenState on every tracked allocation site in `m`.
+func CrossCheckSummariesVsAndersen(m const *ir.Module, andSt const *AndersenState, sumSt const *SummaryState) CrossCheckReport {
+	var rep CrossCheckReport
+	for si := u32(0); si < sumSt.SiteCount; si++ {
+		ss := sumSt.Sites[si]
+		if ss.AllocID == 0 || ss.AllocID >= m.AllocCount { continue }
+		rep.SitesChecked++
+		af := m.Allocs[ss.AllocID].Flags
+		andEsc := (af & (ir.AFEscapesRet | ir.AFEscapesParam | ir.AFEscapesGlob | ir.AFEscapesFiber | ir.AFNonLIFO)) != 0
+		sumEsc := (ss.EscapeFlags & (SE_EscRet | SE_EscParam | SE_EscGlobal | SE_EscFiber | SE_EscUnknown | SE_NonLIFO)) != 0
+		if andEsc == sumEsc {
+			rep.ExactAgree++
+		} else if andEsc && !sumEsc {
+			rep.SummaryTighter++
+		} else {
+			rep.SummaryMoreConservative++
+		}
+	}
+	return rep
+}

@@ -9,6 +9,7 @@ import (
 
 var m ir.Module
 var andSt verify.AndersenState
+var sumSt verify.SummaryState
 var vrSt verify.VRangeState
 var tlaSt verify.TLABFSState
 var bmcCtx bv.BMCCtx
@@ -273,4 +274,260 @@ func TestLinearFatReturnOwnershipAndAuditJSON(t *testing.T) {
 	if nJson < 100 {
 		t.Error("expected valid JSON evidence bundle with final_heap_ops and diagnostics")
 	}
+}
+
+func TestCompositionalSCCSummariesContextSensitivityAndRecursion(t *testing.T) {
+	m.Reset("scc_summaries", ir.LayoutX64())
+	gSink := m.AddGlobal("g_sink", ir.TyRawPtr, ir.AddrGeneric, true, false)
+
+	// 1. makeBuf(n) -> rawptr (returns fresh alloc)
+	p1 := [1]u32{ir.TyI64}
+	fMake := m.AddFunc("makeBuf", p1[:], ir.TyRawPtr)
+	bMake := m.AddBlock(fMake, ir.HintNone)
+	nVal := m.FuncParamVal(fMake, 0)
+	aidMake := m.AddAllocSite(fMake, ir.TyRawPtr, 0)
+	pNew := m.NewVal(ir.TyRawPtr)
+	m.Emit(bMake, ir.Inst{Op: ir.OpAllocLinear, Dst: pNew, TypeID: ir.TyRawPtr, A: aidMake, B: nVal})
+	m.EmitRet(bMake, pNew)
+
+	// 2. storeInto(dst, val): *dst = val (ParamStoreToParam[1] |= 1<<0)
+	p2 := [2]u32{ir.TyRawPtr, ir.TyRawPtr}
+	fStore := m.AddFunc("storeInto", p2[:], ir.TyVoid)
+	bStore := m.AddBlock(fStore, ir.HintNone)
+	m.Emit(bStore, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: m.FuncParamVal(fStore, 0), B: m.FuncParamVal(fStore, 1)})
+	m.Emit(bStore, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	// 3. Mutually recursive SCC: idA(p) -> idB(p) -> idA(p) | p
+	pPtr := [1]u32{ir.TyRawPtr}
+	fIdA := m.AddFunc("idA", pPtr[:], ir.TyRawPtr)
+	fIdB := m.AddFunc("idB", pPtr[:], ir.TyRawPtr)
+
+	bA := m.AddBlock(fIdA, ir.HintNone)
+	aArg := m.ArgCount; m.AddArg(m.FuncParamVal(fIdA, 0))
+	aRes := m.NewVal(ir.TyRawPtr)
+	m.Emit(bA, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: aRes, TypeID: ir.TyRawPtr, A: fIdB, B: aArg, C: 1})
+	m.EmitRet(bA, aRes)
+
+	bB0 := m.AddBlock(fIdB, ir.HintNone)
+	bBRec := m.AddBlock(fIdB, ir.HintNone)
+	bBRet := m.AddBlock(fIdB, ir.HintNone)
+	bCond := m.EmitConstInt(bB0, ir.TyBool, 0)
+	m.Emit(bB0, ir.Inst{Op: ir.OpCondBr, A: bCond, B: bBRec, C: bBRet})
+	bArg := m.ArgCount; m.AddArg(m.FuncParamVal(fIdB, 0))
+	bRes := m.NewVal(ir.TyRawPtr)
+	m.Emit(bBRec, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: bRes, TypeID: ir.TyRawPtr, A: fIdA, B: bArg, C: 1})
+	m.EmitRet(bBRec, bRes)
+	m.EmitRet(bBRet, m.FuncParamVal(fIdB, 0))
+
+	// 4. main(): calls makeBuf locally (localBox) and globally (globBox via storeInto + idA)
+	empty := [0]u32{}
+	fMain := m.AddFunc("main", empty[:], ir.TyVoid)
+	m.EntryFunc = i32(fMain)
+	bMain := m.AddBlock(fMain, ir.HintNone)
+	c64 := m.EmitConstInt(bMain, ir.TyI64, 64)
+	// Local-only object stored into local container
+	locBox := m.NewVal(ir.TyRawPtr)
+	m.Emit(bMain, ir.Inst{Op: ir.OpAlloca, Dst: locBox, TypeID: ir.TyRawPtr, A: m.AddAllocSite(fMain, ir.TyRawPtr, 1)})
+	locVal := m.NewVal(ir.TyRawPtr)
+	m.Emit(bMain, ir.Inst{Op: ir.OpAllocLinear, Dst: locVal, TypeID: ir.TyRawPtr, A: m.AddAllocSite(fMain, ir.TyRawPtr, 1), B: c64})
+	as1 := m.ArgCount; m.AddArg(locBox); m.AddArg(locVal)
+	m.Emit(bMain, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: fStore, B: as1, C: 2})
+	// Escaping object passed through mutual recursion idA and stored into global gSink
+	escVal := m.NewVal(ir.TyRawPtr)
+	escAid := m.AddAllocSite(fMain, ir.TyRawPtr, 1)
+	m.Emit(bMain, ir.Inst{Op: ir.OpAllocLinear, Dst: escVal, TypeID: ir.TyRawPtr, A: escAid, B: c64})
+	as2 := m.ArgCount; m.AddArg(escVal)
+	aliased := m.NewVal(ir.TyRawPtr)
+	m.Emit(bMain, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: aliased, TypeID: ir.TyRawPtr, A: fIdA, B: as2, C: 1})
+	gAddr := m.NewVal(ir.TyRawPtr)
+	m.Emit(bMain, ir.Inst{Op: ir.OpAddrGlobal, Dst: gAddr, TypeID: ir.TyRawPtr, A: gSink})
+	as3 := m.ArgCount; m.AddArg(gAddr); m.AddArg(aliased)
+	m.Emit(bMain, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: fStore, B: as3, C: 2})
+	m.Emit(bMain, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	verify.SolveAndersen(&m, &andSt)
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+
+	if !sumSt.AllConverged || sumSt.AnyBudgetHit {
+		t.Error("expected SCC summaries to converge cleanly without budget hit")
+	}
+	if (sumSt.Summaries[fMake].RetOrigin[0] & verify.RO_FreshAlloc) == 0 {
+		t.Error("makeBuf must summarize return slot 0 as RO_FreshAlloc")
+	}
+	if (sumSt.Summaries[fStore].ParamEff[0]&verify.PE_Write) == 0 || (sumSt.Summaries[fStore].ParamStoreToParam[1]&1) == 0 {
+		t.Error("storeInto must summarize param 1 stored into param 0")
+	}
+	if sumSt.Summaries[fIdA].SCCSize != 2 || sumSt.Summaries[fIdB].SCCSize != 2 {
+		t.Error("idA/idB must form a size-2 mutual-recursion SCC")
+	}
+	if (sumSt.Summaries[fIdA].RetFromParam[0] & 1) == 0 {
+		t.Error("mutual recursion idA/idB must propagate param 0 to return slot 0")
+	}
+	// Verify context-sensitive separation: locVal stays non-escaping while escVal escapes globally!
+	foundLoc := false
+	foundEsc := false
+	for si := u32(0); si < sumSt.SiteCount; si++ {
+		ss := sumSt.Sites[si]
+		if ss.FuncID == fMain && ss.AllocID == escAid {
+			foundEsc = true
+			if (ss.EscapeFlags & verify.SE_EscGlobal) == 0 {
+				t.Error("escVal passed through mutual recursion into gSink must have SE_EscGlobal")
+			}
+		} else if ss.FuncID == fMain && ss.AllocID != 0 && ss.AllocID != escAid {
+			foundLoc = true
+			if (ss.EscapeFlags & (verify.SE_EscGlobal | verify.SE_EscRet | verify.SE_EscParam)) != 0 {
+				t.Error("locVal stored into local box via storeInto must stay local (no false global escape!)")
+			}
+		}
+	}
+	if !foundLoc || !foundEsc {
+		t.Error("missing main site summaries")
+	}
+	cc := verify.CrossCheckSummariesVsAndersen(&m, &andSt, &sumSt)
+	if cc.SitesChecked < 4 {
+		t.Error("cross-check should inspect all allocation sites")
+	}
+}
+
+func TestCompositionalSummaryIndirectTargetInvalidation(t *testing.T) {
+	m.Reset("indirect_inval", ir.LayoutX64())
+	gSink := m.AddGlobal("g_sink", ir.TyRawPtr, ir.AddrGeneric, true, false)
+	p1 := [1]u32{ir.TyRawPtr}
+
+	// pureSink(p): only reads p
+	fPure := m.AddFunc("pureSink", p1[:], ir.TyVoid)
+	bP := m.AddBlock(fPure, ir.HintNone)
+	tmp := m.NewVal(ir.TyI64)
+	m.Emit(bP, ir.Inst{Op: ir.OpLoad, Dst: tmp, TypeID: ir.TyI64, A: m.FuncParamVal(fPure, 0)})
+	m.Emit(bP, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	// globSink(p): publishes p to gSink
+	fGlob := m.AddFunc("globSink", p1[:], ir.TyVoid)
+	bG := m.AddBlock(fGlob, ir.HintNone)
+	ga := m.NewVal(ir.TyRawPtr)
+	m.Emit(bG, ir.Inst{Op: ir.OpAddrGlobal, Dst: ga, TypeID: ir.TyRawPtr, A: gSink})
+	m.Emit(bG, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: ga, B: m.FuncParamVal(fGlob, 0)})
+	m.Emit(bG, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	// dispatch(fn, p): OpCallIndirect(fn, p)
+	p2 := [2]u32{ir.TyRawPtr, ir.TyRawPtr}
+	fDisp := m.AddFunc("dispatch", p2[:], ir.TyVoid)
+	bD := m.AddBlock(fDisp, ir.HintNone)
+	asD := m.ArgCount; m.AddArg(m.FuncParamVal(fDisp, 1))
+	callIdx := m.InstCount
+	m.Emit(bD, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: m.FuncParamVal(fDisp, 0), B: asD, C: 1})
+	m.Emit(bD, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	// 1. Only pureSink in indirect target set -> param 1 does NOT escape globally!
+	sumSt.ClearIndirectHints(&m)
+	sumSt.AddIndirectTarget(fDisp, callIdx, fPure)
+	verify.SolveSummaries(&m, &sumSt)
+	if (sumSt.Summaries[fDisp].ParamEff[1] & verify.PE_EscGlobal) != 0 {
+		t.Error("dispatch with only pureSink target should not mark param 1 as PE_EscGlobal")
+	}
+	if (sumSt.Summaries[fDisp].ParamEff[1] & verify.PE_Read) == 0 {
+		t.Error("dispatch with pureSink target should mark param 1 as PE_Read")
+	}
+
+	// 2. Expanding target set with globSink invalidates dispatch and marks param 1 as PE_EscGlobal!
+	sumSt.AddIndirectTarget(fDisp, callIdx, fGlob)
+	verify.SolveSummaries(&m, &sumSt)
+	if (sumSt.Summaries[fDisp].ParamEff[1] & verify.PE_EscGlobal) == 0 {
+		t.Error("expanding indirect target set with globSink must invalidate and set PE_EscGlobal")
+	}
+}
+
+func TestCompositionalSummaryScalabilityManySmallAndGiantFunction(t *testing.T) {
+	// Stress Test 1: 300 independent small functions (1,200 total allocation sites > ir.MaxAllocs=512).
+	// Unchanged small functions must keep WordStride == 1 regardless of total module size!
+	m.Reset("stress_many_small", ir.LayoutX64())
+	empty := [0]u32{}
+	for fi := u32(0); fi < 300; fi++ {
+		f := m.AddFunc("small", empty[:], ir.TyVoid)
+		b := m.AddBlock(f, ir.HintNone)
+		c8 := m.EmitConstInt(b, ir.TyI64, 8)
+		for k := u32(0); k < 4; k++ {
+			v := m.NewVal(ir.TyRawPtr)
+			m.Emit(b, ir.Inst{Op: ir.OpAllocLinear, Dst: v, TypeID: ir.TyRawPtr, A: 0, B: c8})
+		}
+		m.Emit(b, ir.Inst{Op: ir.OpReturn, Aux: 0})
+	}
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged || sumSt.AnyBudgetHit || sumSt.SiteOverflow {
+		t.Error("many-small-functions stress test (1,200 sites) must converge with 0 overflow")
+	}
+	if sumSt.SiteCount != 1200 {
+		t.Error("expected exactly 1200 tracked sites across 300 functions")
+	}
+	if sumSt.Summaries[0].WordStride != 1 || sumSt.MaxWordStride != 1 {
+		t.Error("small functions must retain WordStride == 1 regardless of 1200 global sites")
+	}
+
+	// Stress Test 2: ONE giant function with 2,200 allocation sites (far beyond 512 and 2048!).
+	// Adaptive multi-word local sets must handle >2048 sites in a single function without overflow!
+	m.Reset("stress_giant_fn", ir.LayoutX64())
+	gSink := m.AddGlobal("g_giant", ir.TyRawPtr, ir.AddrGeneric, true, false)
+	fg := m.AddFunc("giant", empty[:], ir.TyVoid)
+	bg := m.AddBlock(fg, ir.HintNone)
+	c16 := m.EmitConstInt(bg, ir.TyI64, 16)
+	ga := m.NewVal(ir.TyRawPtr)
+	m.Emit(bg, ir.Inst{Op: ir.OpAddrGlobal, Dst: ga, TypeID: ir.TyRawPtr, A: gSink})
+	for k := u32(0); k < 2200; k++ {
+		v := m.NewVal(ir.TyRawPtr)
+		m.Emit(bg, ir.Inst{Op: ir.OpAllocLinear, Dst: v, TypeID: ir.TyRawPtr, A: 0, B: c16})
+		if k == 0 {
+			m.Emit(bg, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: ga, B: v})
+		}
+	}
+	m.Emit(bg, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged || sumSt.AnyBudgetHit || sumSt.SiteOverflow {
+		t.Error("giant single-function stress test (2,200 sites) must converge with 0 overflow")
+	}
+	if sumSt.SiteCount != 2200 || sumSt.Summaries[fg].WordStride < 35 {
+		t.Error("expected 2200 sites and adaptive multi-word stride >= 35")
+	}
+	if (sumSt.Sites[0].EscapeFlags & verify.SE_EscGlobal) == 0 {
+		t.Error("site 0 stored into g_giant must have SE_EscGlobal")
+	}
+	if sumSt.Sites[2199].EscapeFlags != 0 {
+		t.Error("site 2199 must remain non-escaping")
+	}
+}
+
+func runSiteScaleBenchmark(t *testing.T, fnCount u32, sitesPerFn u32) {
+	m.Reset("scale_bench", ir.LayoutX64())
+	empty := [0]u32{}
+	for fi := u32(0); fi < fnCount; fi++ {
+		f := m.AddFunc("fn", empty[:], ir.TyVoid)
+		b := m.AddBlock(f, ir.HintNone)
+		c8 := m.EmitConstInt(b, ir.TyI64, 8)
+		for k := u32(0); k < sitesPerFn; k++ {
+			v := m.NewVal(ir.TyRawPtr)
+			m.Emit(b, ir.Inst{Op: ir.OpAllocLinear, Dst: v, TypeID: ir.TyRawPtr, A: 0, B: c8})
+		}
+		m.Emit(b, ir.Inst{Op: ir.OpReturn, Aux: 0})
+	}
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	want := fnCount * sitesPerFn
+	if !sumSt.AllConverged || sumSt.AnyBudgetHit || sumSt.SiteOverflow || sumSt.SiteCount != want || sumSt.MaxWordStride != 1 {
+		t.Error("scale benchmark failed to converge with 1-word local sets and zero overflow")
+	}
+}
+
+func TestCompositionalSummaryScale512(t *testing.T) {
+	runSiteScaleBenchmark(t, 128, 4) // 512 sites
+}
+
+func TestCompositionalSummaryScale2048(t *testing.T) {
+	runSiteScaleBenchmark(t, 512, 4) // 2048 sites
+}
+
+func TestCompositionalSummaryScale3072(t *testing.T) {
+	runSiteScaleBenchmark(t, 768, 4) // 3072 sites (> 2048)
 }
