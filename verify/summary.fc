@@ -115,6 +115,8 @@ type SummaryState struct {
 	TotalRevisits   u32
 	AllConverged    bool
 	AnyBudgetHit    bool
+	BudgetFunc      u32
+	BudgetReason    u8 // 1=localVals, 2=localObjs, 3=workWords, 4=funcIter, 5=sccIter
 
 	// Optional caller-provided indirect/interface call targets (e.g. from Go type/RTA info)
 	IndirectHints   [MaxIndirectHint]IndirectTarget
@@ -198,6 +200,8 @@ func (st *SummaryState) Reset(m const *ir.Module) {
 	st.TotalRevisits = 0
 	st.AllConverged = true
 	st.AnyBudgetHit = false
+	st.BudgetFunc = 0
+	st.BudgetReason = 0
 	st.EdgeCount = 0
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
 		st.Summaries[fi] = FuncSummary{}
@@ -493,6 +497,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		cleanupLocalVals()
 		setConservativeTopSummary(&cur, fn.ParamCount)
 		st.AnyBudgetHit = true
+		if st.BudgetReason == 0 { st.BudgetFunc = fi; st.BudgetReason = 1 }
 		st.Summaries[fi] = cur
 		return !oldSum.Equal(&cur)
 	}
@@ -602,6 +607,10 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				}
 				st.InstToObj[usize(dlv)] = oid
 			} else if op == ir.OpCall || op == ir.OpCallIndirect {
+				// Pure single-scalar / void calls cannot return a fresh heap object.
+				if ins.Aux <= 1 && (ins.TypeID == ir.TyVoid || isPureScalarAllocType(ins.TypeID)) {
+					continue
+				}
 				if usize(objCnt) >= MaxLocalObjs {
 					budgetHit = true; break
 				}
@@ -683,6 +692,10 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		cur.LocalObjCount = u16(objCnt)
 		cur.WordStride = u16(stride)
 		st.AnyBudgetHit = true
+		if st.BudgetReason == 0 {
+			st.BudgetFunc = fi
+			if budgetHit { st.BudgetReason = 2 } else { st.BudgetReason = 3 }
+		}
 		st.Summaries[fi] = cur
 		return !oldSum.Equal(&cur)
 	}
@@ -771,7 +784,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 
 	// 3. Intra-procedural fixed-point with compositional callee summary application!
 	converged := false
-	for iter := u32(0); iter < 32; iter++ {
+	for iter := u32(0); iter < 64; iter++ {
 		changed := false
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
@@ -1203,6 +1216,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		setConservativeTopSummary(&cur, fn.ParamCount)
 		st.AnyBudgetHit = true
 		st.AllConverged = false
+		if st.BudgetReason == 0 { st.BudgetFunc = fi; st.BudgetReason = 4 }
 	} else {
 		cur.Flags |= 8 // Converged
 		// Extract final FuncSummary from local object escape results!
@@ -1277,7 +1291,7 @@ func SolveSummaries(m const *ir.Module, st *SummaryState) {
 			_ = analyzeFuncSummary(m, st, fi, true)
 		} else {
 			sccConv := false
-			for iter := u32(0); iter < 16; iter++ {
+			for iter := u32(0); iter < 32; iter++ {
 				changed := false
 				for k := u32(0); k < cnt; k++ {
 					fi := st.SCCMembers[start+k]
@@ -1293,6 +1307,7 @@ func SolveSummaries(m const *ir.Module, st *SummaryState) {
 			if !sccConv {
 				st.AnyBudgetHit = true
 				st.AllConverged = false
+				if st.BudgetReason == 0 { st.BudgetFunc = st.SCCMembers[start]; st.BudgetReason = 5 }
 				for k := u32(0); k < cnt; k++ {
 					fi := st.SCCMembers[start+k]
 					setConservativeTopSummary(&st.Summaries[fi], m.Funcs[fi].ParamCount)
