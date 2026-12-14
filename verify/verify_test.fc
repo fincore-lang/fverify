@@ -818,3 +818,54 @@ func TestSummaryCanonicalGlobalAndScalarValCompression(t *testing.T) {
 		t.Error("local alloc in giant init must remain non-escaping")
 	}
 }
+
+func TestSummaryZeroInitAndSyscallReadWriteEffects(t *testing.T) {
+	m.Reset("sys_rw_eff", ir.LayoutX64())
+	ps := [2]u32{ir.TyI64, ir.TyRawPtr}
+
+	// 1. write_buf(fd, buf): SYS_write(1) -> buf is PE_Read ONLY (no PE_Write!)
+	fWrite := m.AddFunc("write_buf", ps[:], ir.TyI64)
+	bw := m.AddBlock(fWrite, ir.HintNone)
+	wFd := m.FuncParamVal(fWrite, 0)
+	wBuf := m.FuncParamVal(fWrite, 1)
+	cSysW := m.EmitConstInt(bw, ir.TyI64, 1)
+	cLen := m.EmitConstInt(bw, ir.TyI64, 16)
+	wAs := m.ArgCount; m.AddArg(wFd); m.AddArg(wBuf); m.AddArg(cLen)
+	wRes := m.NewVal(ir.TyI64)
+	m.Emit(bw, ir.Inst{Op: ir.OpSyscall, Dst: wRes, TypeID: ir.TyI64, A: cSysW, B: wAs, C: 3})
+	m.EmitRet(bw, wRes)
+
+	// 2. read_buf(fd, buf): SYS_read(0) -> buf MUST get PE_Write!
+	fRead := m.AddFunc("read_buf", ps[:], ir.TyI64)
+	br := m.AddBlock(fRead, ir.HintNone)
+	rFd := m.FuncParamVal(fRead, 0)
+	rBuf := m.FuncParamVal(fRead, 1)
+	cSysR := m.EmitConstInt(br, ir.TyI64, 0)
+	cLen2 := m.EmitConstInt(br, ir.TyI64, 16)
+	rAs := m.ArgCount; m.AddArg(rFd); m.AddArg(rBuf); m.AddArg(cLen2)
+	rRes := m.NewVal(ir.TyI64)
+	m.Emit(br, ir.Inst{Op: ir.OpSyscall, Dst: rRes, TypeID: ir.TyI64, A: cSysR, B: rAs, C: 3})
+	m.EmitRet(br, rRes)
+
+	// 3. zero_buf(fd, buf): OpZeroInit -> buf MUST get PE_Write!
+	fZero := m.AddFunc("zero_buf", ps[:], ir.TyVoid)
+	bz := m.AddBlock(fZero, ir.HintNone)
+	zBuf := m.FuncParamVal(fZero, 1)
+	m.Emit(bz, ir.Inst{Op: ir.OpZeroInit, A: zBuf, B: 16})
+	m.Emit(bz, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged {
+		t.Error("expected convergence")
+	}
+	if (sumSt.Summaries[fWrite].ParamEff[1] & verify.PE_Read) == 0 || (sumSt.Summaries[fWrite].ParamEff[1] & verify.PE_Write) != 0 {
+		t.Error("SYS_write must mark buf PE_Read without PE_Write")
+	}
+	if (sumSt.Summaries[fRead].ParamEff[1] & verify.PE_Write) == 0 {
+		t.Error("SYS_read must mark buf PE_Write")
+	}
+	if (sumSt.Summaries[fZero].ParamEff[1] & verify.PE_Write) == 0 {
+		t.Error("OpZeroInit must mark dst PE_Write")
+	}
+}

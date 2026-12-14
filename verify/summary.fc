@@ -871,7 +871,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				if dlv, okD := localIdx(ins.Dst); okD && !(i32(dlv) == canonGlobIntVal && (op == ir.OpIndexAddr || op == ir.OpFieldAddr)) {
 					if _, okA := localIdx(ins.A); okA { keep = true }
 				}
-			} else if op == ir.OpFatMake || op == ir.OpSelect || op == ir.OpExtractField || op == ir.OpMemCopy || op == ir.OpContStart || op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpReturn {
+			} else if op == ir.OpFatMake || op == ir.OpSelect || op == ir.OpExtractField || op == ir.OpMemCopy || op == ir.OpZeroInit || op == ir.OpSyscall || op == ir.OpContStart || op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpReturn {
 				keep = true
 			} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
 				if alv, okA := localIdx(ins.A); okA {
@@ -1154,6 +1154,53 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 							}
 						}
 					}
+				} else if op == ir.OpZeroInit {
+					if ab, okA := valBase(ins.A); okA {
+						for w := usize(0); w < stride; w++ {
+							bits := st.WorkBits[ab+w]
+							for step := u32(0); step < 64 && bits != 0; step++ {
+								o := u32(w<<6) + Ctz64(bits)
+								bits &= bits - 1
+								if o >= objCnt { break }
+								if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
+									p := usize(st.LocalObjParam[o])
+									if (cur.ParamEff[p] & PE_Write) == 0 { cur.ParamEff[p] |= PE_Write; changed = true }
+								}
+							}
+						}
+					}
+				} else if op == ir.OpSyscall {
+					// Syscalls with purely read-only pointer operands (e.g. SYS_write=1, SYS_sendto=44)
+					// only set PE_Read; all other syscalls (e.g. SYS_read=0, SYS_ioctl=16) conservatively set PE_Read|PE_Write.
+					sysEff := PE_Read | PE_Write
+					if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+						defIns := m.Insts[m.ValDefInst[ins.A]-1]
+						if defIns.Op == ir.OpConstInt && defIns.A < m.ConstCount {
+							trap := m.Consts[defIns.A]
+							if trap == 1 || trap == 2 || trap == 20 || trap == 44 || trap == 80 || trap == 82 || trap == 83 || trap == 84 || trap == 87 || trap == 90 || trap == 257 {
+								sysEff = PE_Read
+							}
+						}
+					}
+					for ap := u32(0); ap < ins.C && ins.B+ap < m.ArgCount; ap++ {
+						if ab, okA := valBase(m.Args[ins.B+ap]); okA {
+							for w := usize(0); w < stride; w++ {
+								bits := st.WorkBits[ab+w]
+								for step := u32(0); step < 64 && bits != 0; step++ {
+									o := u32(w<<6) + Ctz64(bits)
+									bits &= bits - 1
+									if o >= objCnt { break }
+									if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
+										p := usize(st.LocalObjParam[o])
+										if (cur.ParamEff[p] & sysEff) != sysEff {
+											cur.ParamEff[p] |= sysEff
+											changed = true
+										}
+									}
+								}
+							}
+						}
+					}
 				} else if op == ir.OpContStart {
 					cur.Flags |= 2 // MaySpawnFiber
 					if ins.Aux == 1 {
@@ -1195,7 +1242,25 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					if unknownTarget {
 						cur.Flags |= 1 // HasUnknownEffect
 						for ap := u32(0); ap < ins.C && ins.B+ap < m.ArgCount; ap++ {
-							if markEscFromVal(m.Args[ins.B+ap], SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
+							av := m.Args[ins.B+ap]
+							if markEscFromVal(av, SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
+							if ab, okA := valBase(av); okA {
+								for w := usize(0); w < stride; w++ {
+									bits := st.WorkBits[ab+w]
+									for step := u32(0); step < 64 && bits != 0; step++ {
+										o := u32(w<<6) + Ctz64(bits)
+										bits &= bits - 1
+										if o >= objCnt { break }
+										if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
+											p := usize(st.LocalObjParam[o])
+											if (cur.ParamEff[p] & (PE_Read | PE_Write)) != (PE_Read | PE_Write) {
+												cur.ParamEff[p] |= PE_Read | PE_Write
+												changed = true
+											}
+										}
+									}
+								}
+							}
 						}
 						if okD && wbSet(st.WorkBits[:], db, ObjUnknown) { changed = true }
 					} else {
