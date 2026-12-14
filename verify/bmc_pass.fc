@@ -93,5 +93,11 @@ func RunBMCPass(m *ir.Module, bmc *bv.BMCCtx, width u32) BMCPassResult {
 			}
 		}
 	}
+	h := m.Fingerprint()
+	rule := ir.ProofRefl
+	if res.ProvenCount > 0 {
+		rule = ir.ProofRUP
+	}
+	_ = m.RecordProofStep(ir.PassBMC, rule, h, h, res.ProvenCount, res.ProvenCount)
 	return res
 }

@@ -647,3 +647,52 @@ func TestCompositionalSummaryFieldSensitivity(t *testing.T) {
 		t.Error("sameFieldLeak MUST soundly taint x with PE_EscGlobal when written through r.err")
 	}
 }
+
+func TestComposableProofPathEvidenceJSONAndGate(t *testing.T) {
+	m.Reset("proof_path_demo", ir.LayoutX64())
+	ps := [1]u32{ir.TyI64}
+	fid := m.AddFunc("double_x", ps[:], ir.TyI64)
+	bb := m.AddBlock(fid, ir.HintNone)
+	px := m.FuncParamVal(fid, 0)
+	sum := m.EmitBin(bb, ir.BinAdd, ir.TyI64, px, px)
+	m.EmitRet(bb, sum)
+
+	verify.RunAll(&m, &andSt, &vrSt)
+	chk := ir.VerifyProofPath(&m)
+	if !chk.Valid || chk.StepCount < 7 || chk.BrokenAt != -1 {
+		t.Error("RunAll must emit a valid continuous Id[IR] proof path with >= 7 steps")
+	}
+
+	var jbuf [8192]byte
+	jn := verify.EmitAuditJSON(&m, &andSt, jbuf[:])
+	if jn < 200 {
+		t.Error("expected rich fmir-evidence-v1 JSON with proof_path")
+	}
+	// Verify `"proof_path"` and `"Id[IR]"` appear in emitted JSON
+	hasPath := false
+	hasIdIR := false
+	for i := usize(0); i+12 <= jn; i++ {
+		if jbuf[i] == '"' && jbuf[i+1] == 'p' && jbuf[i+2] == 'r' && jbuf[i+3] == 'o' && jbuf[i+4] == 'o' && jbuf[i+5] == 'f' && jbuf[i+6] == '_' && jbuf[i+7] == 'p' && jbuf[i+8] == 'a' && jbuf[i+9] == 't' && jbuf[i+10] == 'h' {
+			hasPath = true
+		}
+		if jbuf[i] == 'I' && jbuf[i+1] == 'd' && jbuf[i+2] == '[' && jbuf[i+3] == 'I' && jbuf[i+4] == 'R' && jbuf[i+5] == ']' {
+			hasIdIR = true
+		}
+	}
+	if !hasPath || !hasIdIR {
+		t.Error("fmir-evidence-v1 JSON missing proof_path or Id[IR] type marker")
+	}
+
+	// Domination gate accepts valid proof path and rejects broken proof path!
+	snapOk := verify.CaptureSnapshot(&m)
+	gOk := verify.CheckDominationGate(snapOk, snapOk)
+	if !gOk.Passed || gOk.ProofPathBroken {
+		t.Error("domination gate should pass on valid proof path")
+	}
+	m.ProofSteps[0].StepWitness ^= 0xFF
+	snapBad := verify.CaptureSnapshot(&m)
+	gBad := verify.CheckDominationGate(snapOk, snapBad)
+	if gBad.Passed || !gBad.ProofPathBroken {
+		t.Error("domination gate must fail when proof path witness is tampered")
+	}
+}

@@ -13,6 +13,9 @@ type AuditSnapshot struct {
 	TrustBoundaries   u32
 	GPUEligibleFuncs  u32
 	LineageEntries    u32
+	ProofSteps        u32
+	ProofPathValid    bool
+	ComposedWitness   u64
 }
 
 type GateResult struct {
@@ -21,9 +24,11 @@ type GateResult struct {
 	ProofRegressed     bool
 	TrustRegressed     bool
 	GPURegressed       bool
+	ProofPathBroken    bool
 }
 
 func CaptureSnapshot(m const *ir.Module) AuditSnapshot {
+	pchk := ir.VerifyProofPath(m)
 	return AuditSnapshot{
 		Errors:            m.Strings.ErrorCount(),
 		TotalAsserts:      m.TotalAsserts,
@@ -31,6 +36,9 @@ func CaptureSnapshot(m const *ir.Module) AuditSnapshot {
 		TrustBoundaries:   m.TrustBoundaries,
 		GPUEligibleFuncs:  m.GPUEligibleFuncs,
 		LineageEntries:    m.LineageCount,
+		ProofSteps:        pchk.StepCount,
+		ProofPathValid:    pchk.Valid,
+		ComposedWitness:   pchk.ComposedWitness,
 	}
 }
 
@@ -50,6 +58,10 @@ func CheckDominationGate(baseline AuditSnapshot, current AuditSnapshot) GateResu
 	}
 	if current.GPUEligibleFuncs < baseline.GPUEligibleFuncs {
 		r.GPURegressed = true
+		r.Passed = false
+	}
+	if !current.ProofPathValid {
+		r.ProofPathBroken = true
 		r.Passed = false
 	}
 	return r

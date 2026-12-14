@@ -83,7 +83,45 @@ func EmitAuditJSON(m const *ir.Module, andSt const *AndersenState, buf []byte) u
 		hw = m.Lineage[m.LineageCount-1].Witness
 	}
 	ir.BufAppendHex64(buf, &pos, hw)
-	ir.BufAppendStr(buf, &pos, "\"\n  },\n  \"functions\": [\n")
+	ir.BufAppendStr(buf, &pos, "\"\n  },\n  \"proof_path\": {\n")
+	pchk := ir.VerifyProofPath(m)
+	ir.BufAppendStr(buf, &pos, "    \"type\": \"Id[IR]\",\n    \"valid\": ")
+	if pchk.Valid { ir.BufAppendStr(buf, &pos, "true") } else { ir.BufAppendStr(buf, &pos, "false") }
+	ir.BufAppendStr(buf, &pos, ",\n    \"steps_count\": ")
+	ir.BufAppendU64(buf, &pos, u64(pchk.StepCount))
+	ir.BufAppendStr(buf, &pos, ",\n    \"total_ops\": ")
+	ir.BufAppendU64(buf, &pos, u64(pchk.TotalOps))
+	ir.BufAppendStr(buf, &pos, ",\n    \"total_rup_proven\": ")
+	ir.BufAppendU64(buf, &pos, u64(pchk.TotalRupProven))
+	ir.BufAppendStr(buf, &pos, ",\n    \"broken_at\": ")
+	ir.BufAppendI64(buf, &pos, i64(pchk.BrokenAt))
+	ir.BufAppendStr(buf, &pos, ",\n    \"start_hash\": \"")
+	ir.BufAppendHex64(buf, &pos, pchk.StartHash)
+	ir.BufAppendStr(buf, &pos, "\",\n    \"end_hash\": \"")
+	ir.BufAppendHex64(buf, &pos, pchk.EndHash)
+	ir.BufAppendStr(buf, &pos, "\",\n    \"composed_witness\": \"")
+	ir.BufAppendHex64(buf, &pos, pchk.ComposedWitness)
+	ir.BufAppendStr(buf, &pos, "\",\n    \"steps\": [")
+	for si := u32(0); si < m.ProofStepCount; si++ {
+		ps := m.ProofSteps[si]
+		if si > 0 { ir.BufAppendStr(buf, &pos, ", ") }
+		ir.BufAppendStr(buf, &pos, "{\"pass\": \"")
+		ir.BufAppendStr(buf, &pos, ir.PassName(ps.PassID))
+		ir.BufAppendStr(buf, &pos, "\", \"rule\": \"")
+		ir.BufAppendStr(buf, &pos, ir.ProofRuleName(ps.RuleKind))
+		ir.BufAppendStr(buf, &pos, "\", \"src\": \"")
+		ir.BufAppendHex64(buf, &pos, ps.SrcHash)
+		ir.BufAppendStr(buf, &pos, "\", \"dst\": \"")
+		ir.BufAppendHex64(buf, &pos, ps.DstHash)
+		ir.BufAppendStr(buf, &pos, "\", \"ops\": ")
+		ir.BufAppendU64(buf, &pos, u64(ps.OpsAffected))
+		ir.BufAppendStr(buf, &pos, ", \"rup\": ")
+		ir.BufAppendU64(buf, &pos, u64(ps.RupProven))
+		ir.BufAppendStr(buf, &pos, ", \"witness\": \"")
+		ir.BufAppendHex64(buf, &pos, ps.StepWitness)
+		ir.BufAppendStr(buf, &pos, "\"}")
+	}
+	ir.BufAppendStr(buf, &pos, "]\n  },\n  \"functions\": [\n")
 	for fi := u32(0); fi < m.FuncCount; fi++ {
 		fn := m.Funcs[fi]
 		if fi > 0 { ir.BufAppendStr(buf, &pos, ",\n") }
@@ -104,18 +142,53 @@ func EmitAuditJSON(m const *ir.Module, andSt const *AndersenState, buf []byte) u
 }
 
 // RunPostAndersenChecks runs value-range, linearity/borrow, prophecy, temporal,
-// and GPU eligibility checks on a module (can be run after frontend promotions & opt).
+// and GPU eligibility checks on a module (can be run after frontend promotions & opt),
+// recording each pass as a composable `Id[IR]` proof-path step.
 func RunPostAndersenChecks(m *ir.Module, vrSt *VRangeState) {
+	h := m.Fingerprint()
+	preDis := m.DischargedAsserts
 	RunVRange(m, vrSt)
+	hNext := m.Fingerprint()
+	vrOps := m.VRangeBCE + (m.DischargedAsserts - preDis)
+	vrRule := ir.ProofRefl
+	if m.DischargedAsserts > preDis { vrRule = ir.ProofDischarge }
+	_ = m.RecordProofStep(ir.PassVRange, vrRule, h, hNext, vrOps, 0)
+	h = hNext
+
 	RunLinearAndTermination(m)
-	_ = RunRustHornProphecy(m)
+	hNext = m.Fingerprint()
+	_ = m.RecordProofStep(ir.PassLinear, ir.ProofRefl, h, hNext, m.FuncCount, 0)
+	h = hNext
+
+	propDis := RunRustHornProphecy(m)
+	hNext = m.Fingerprint()
+	propRule := ir.ProofRefl
+	if propDis > 0 { propRule = ir.ProofDischarge }
+	_ = m.RecordProofStep(ir.PassProphecy, propRule, h, hNext, propDis, 0)
+	h = hNext
+
 	RunTemporalChecks(m)
+	hNext = m.Fingerprint()
+	_ = m.RecordProofStep(ir.PassTemporal, ir.ProofRefl, h, hNext, m.TemporalInvariants, 0)
+	h = hNext
+
 	RunGPUGate(m)
+	hNext = m.Fingerprint()
+	_ = m.RecordProofStep(ir.PassGPUGate, ir.ProofRefl, h, hNext, m.GPUEligibleFuncs, 0)
 }
 
 // RunAll executes the complete fMIR formal verification suite in canonical order.
 func RunAll(m *ir.Module, andSt *AndersenState, vrSt *VRangeState) {
-	_ = ir.LowerBuiltInDialects(m)
+	h0 := m.Fingerprint()
+	lowered := ir.LowerBuiltInDialects(m)
+	h1 := m.Fingerprint()
+	dialRule := ir.ProofRefl
+	if h1 != h0 || lowered > 0 { dialRule = ir.ProofRewrite }
+	_ = m.RecordProofStep(ir.PassFrontend, dialRule, h0, h1, lowered, 0)
+
 	SolveAndersen(m, andSt)
+	h2 := m.Fingerprint()
+	_ = m.RecordProofStep(ir.PassAndersen, ir.ProofRefl, h1, h2, m.AllocCount, 0)
+
 	RunPostAndersenChecks(m, vrSt)
 }
