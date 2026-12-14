@@ -432,7 +432,14 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		return !oldSum.Equal(&cur)
 	}
 
-	// 1. Assign compact local value indices [0..localValCnt) for `fi` (O(insts_in_fi), handles non-contiguous ValueIDs like InitFunc!)
+	// 1. Assign compact local value indices [0..localValCnt) for `fi` (O(insts_in_fi), handles non-contiguous ValueIDs like InitFunc!).
+	//    Exact algebraic canonicalization:
+	//      - Pure scalar SSA producers (`OpConstInt`, `OpConstFloat`, `OpCmp`, `OpUnary`, `OpBinary`,
+	//        and non-pointer `OpLoad`/`OpAtomicLoad`) never hold pointer bits in `WorkBits` and need 0 slots.
+	//      - Every `OpAddrGlobal` has identical immutable points-to `{ObjGlobal, ObjStatic}` -> 1 shared slot.
+	//      - Every `OpConstBytes`/`OpFuncAddr` has identical immutable points-to `{ObjStatic}` -> 1 shared slot.
+	//      - Every `OpFieldAddr`/`OpIndexAddr` directly off a canonical global address has identical immutable
+	//        points-to `{ObjGlobal, ObjStatic}` with `ValIsInterior=true` -> 1 shared slot.
 	localValCnt := usize(0)
 	budgetHit := false
 	internLocalVal := func(v u32) i32 {
@@ -445,14 +452,53 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		localValCnt++
 		return lv
 	}
+	var canonGlobVal i32 = -1
+	var canonGlobIntVal i32 = -1
+	var canonStaticVal i32 = -1
 	for p := u32(0); p < fn.ParamCount; p++ {
 		_ = internLocalVal(m.ParamVals[fn.ParamStart+p])
 	}
 	for rel := u32(0); rel < fn.BlockCount && !budgetHit; rel++ {
 		blk := m.Blocks[fn.BlockStart+rel]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
-			d := m.Insts[blk.InstStart+ii].Dst
-			if d > 0 { _ = internLocalVal(d) }
+			ins := m.Insts[blk.InstStart+ii]
+			d := ins.Dst
+			if d == 0 || usize(d) >= ir.MaxVals { continue }
+			op := ins.Op
+			if op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpCmp || op == ir.OpUnary || op == ir.OpBinary {
+				continue
+			}
+			if (op == ir.OpLoad || op == ir.OpAtomicLoad) && !fmirTypeCanHoldPtr(ins.TypeID) {
+				continue
+			}
+			if op == ir.OpAddrGlobal {
+				if canonGlobVal < 0 {
+					canonGlobVal = internLocalVal(d)
+				} else {
+					st.ValToLocal[d] = canonGlobVal
+				}
+				continue
+			}
+			if op == ir.OpConstBytes || op == ir.OpFuncAddr {
+				if canonStaticVal < 0 {
+					canonStaticVal = internLocalVal(d)
+				} else {
+					st.ValToLocal[d] = canonStaticVal
+				}
+				continue
+			}
+			if (op == ir.OpFieldAddr || op == ir.OpIndexAddr) && ins.A > 0 && usize(ins.A) < ir.MaxVals {
+				alv := st.ValToLocal[ins.A]
+				if alv >= 0 && (alv == canonGlobVal || alv == canonGlobIntVal) {
+					if canonGlobIntVal < 0 {
+						canonGlobIntVal = internLocalVal(d)
+					} else {
+						st.ValToLocal[d] = canonGlobIntVal
+					}
+					continue
+				}
+			}
+			_ = internLocalVal(d)
 		}
 	}
 	valSpan := localValCnt
@@ -489,6 +535,15 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 	cleanupLocalVals := func() {
 		for k := usize(0); k < localValCnt; k++ {
 			st.ValToLocal[st.LocalToVal[k]] = -1
+		}
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				d := m.Insts[blk.InstStart+ii].Dst
+				if d > 0 && usize(d) < ir.MaxVals {
+					st.ValToLocal[d] = -1
+				}
+			}
 		}
 	}
 
@@ -727,6 +782,23 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 	}
 
 	// Seed parameters and local allocations/globals/constants
+	if canonGlobVal >= 0 {
+		vb := usize(canonGlobVal) * stride
+		_ = wbSet(st.WorkBits[:], vb, ObjGlobal)
+		_ = wbSet(st.WorkBits[:], vb, ObjStatic)
+		st.ValIsGlobAddr[usize(canonGlobVal)] = true
+	}
+	if canonGlobIntVal >= 0 {
+		vb := usize(canonGlobIntVal) * stride
+		_ = wbSet(st.WorkBits[:], vb, ObjGlobal)
+		_ = wbSet(st.WorkBits[:], vb, ObjStatic)
+		st.ValIsGlobAddr[usize(canonGlobIntVal)] = true
+		st.ValIsInterior[usize(canonGlobIntVal)] = true
+	}
+	if canonStaticVal >= 0 {
+		vb := usize(canonStaticVal) * stride
+		_ = wbSet(st.WorkBits[:], vb, ObjStatic)
+	}
 	for p := u32(0); p < pCnt; p++ {
 		pv := m.ParamVals[fn.ParamStart+p]
 		if vb, ok := valBase(pv); ok {

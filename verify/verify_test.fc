@@ -771,3 +771,50 @@ func TestCompositionalSummaryUnboundedSitesAndInertAllocaSkip(t *testing.T) {
 		t.Error("pointer-holding OpAlloca must still soundly relay SE_EscRet")
 	}
 }
+
+func TestSummaryCanonicalGlobalAndScalarValCompression(t *testing.T) {
+	m.Reset("giant_init", ir.LayoutX64())
+	arrTy := m.Types.InternArray(ir.TyU8, 4096)
+	gArr := m.AddGlobal("g_table", arrTy, ir.AddrGeneric, false, false)
+	gPtr := m.AddGlobal("g_ptr", ir.TyRawPtr, ir.AddrGeneric, false, false)
+	var empty [0]u32
+	fn := m.AddFunc("_zg_init", empty[:], ir.TyVoid)
+	b := m.AddBlock(fn, ir.HintNone)
+	// Emit >36,000 SSA values (exceeding MaxLocalVals=32768!) via global/static table init ops
+	for k := u32(0); k < 9000; k++ {
+		gp := m.NewVal(ir.TyRawPtr)
+		m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: gArr})
+		idxV := m.EmitConstInt(b, ir.TyI64, i64(k&4095))
+		ep := m.NewVal(ir.TyRawPtr)
+		m.Emit(b, ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: gp, B: idxV, C: 1})
+		valV := m.EmitConstInt(b, ir.TyU8, i64(k&255))
+		m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: ep, B: valV})
+	}
+	// Also emit 1 escaping allocation stored through canonical OpAddrGlobal + 1 local allocation
+	c8 := m.EmitConstInt(b, ir.TyI64, 8)
+	escIdx := m.InstCount
+	escV := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAllocLinear, Dst: escV, TypeID: ir.TyRawPtr, A: 0, B: c8})
+	gp2 := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp2, TypeID: ir.TyRawPtr, A: gPtr})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gp2, B: escV})
+	locIdx := m.InstCount
+	locV := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAllocLinear, Dst: locV, TypeID: ir.TyRawPtr, A: 0, B: c8})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: locV, B: c8})
+	m.Emit(b, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged || sumSt.AnyBudgetHit || sumSt.BudgetReason != 0 {
+		t.Error("giant init with >36000 SSA values must converge with zero budget hit via exact canonicalization")
+	}
+	ssE, okE := sumSt.SiteSummaryAt(&m, escIdx)
+	ssL, okL := sumSt.SiteSummaryAt(&m, locIdx)
+	if !okE || (ssE.EscapeFlags & verify.SE_EscGlobal) == 0 {
+		t.Error("escaping alloc stored via canonical OpAddrGlobal must still prove SE_EscGlobal")
+	}
+	if !okL || ssL.EscapeFlags != 0 {
+		t.Error("local alloc in giant init must remain non-escaping")
+	}
+}
