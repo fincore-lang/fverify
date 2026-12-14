@@ -161,6 +161,7 @@ type SummaryState struct {
 	ValIsGlobAddr   [MaxLocalVals]bool
 	ValAllocaUsed   [MaxLocalVals]bool // true if local value is used outside pure scalar load/store/zeroinit target
 	ValRetCallSite  [MaxLocalVals]i32  // localVal -> local call index (-1 if none)
+	ActiveInsts     [32768]u32         // compacted pointer-relevant InstIdx list for fast fixpoint
 }
 
 func isPureScalarAllocType(tid u32) bool {
@@ -855,15 +856,78 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 	}
 
 	// 3. Intra-procedural fixed-point with compositional callee summary application!
+	//    Compact pointer-relevant instructions once into `st.ActiveInsts` so giant
+	//    scalar/table-init functions skip inert instructions on every fixpoint pass.
+	activeCnt := usize(0)
+	useActive := true
+	for rel := u32(0); rel < fn.BlockCount && useActive; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			op := ins.Op
+			keep := false
+			if op == ir.OpCopy || op == ir.OpCast || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatData || op == ir.OpIndexAddr || op == ir.OpFieldAddr {
+				if dlv, okD := localIdx(ins.Dst); okD && !(i32(dlv) == canonGlobIntVal && (op == ir.OpIndexAddr || op == ir.OpFieldAddr)) {
+					if _, okA := localIdx(ins.A); okA { keep = true }
+				}
+			} else if op == ir.OpFatMake || op == ir.OpSelect || op == ir.OpExtractField || op == ir.OpMemCopy || op == ir.OpContStart || op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpReturn {
+				keep = true
+			} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
+				if alv, okA := localIdx(ins.A); okA {
+					if !(i32(alv) == canonGlobVal || i32(alv) == canonGlobIntVal) || (fmirTypeCanHoldPtr(ins.TypeID) && ins.Dst > 0) {
+						keep = true
+					}
+				}
+			} else if op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg {
+				srcV := ins.B
+				if op == ir.OpCmpXchg { srcV = ins.C }
+				if alv, okA := localIdx(ins.A); okA {
+					_, okS := localIdx(srcV)
+					if !(i32(alv) == canonGlobVal || i32(alv) == canonGlobIntVal) || (okS && fmirTypeCanHoldPtr(ins.TypeID)) {
+						keep = true
+					}
+				}
+			}
+			if keep {
+				if activeCnt < len(st.ActiveInsts) {
+					st.ActiveInsts[activeCnt] = idx
+					activeCnt++
+				} else {
+					useActive = false
+					break
+				}
+			}
+		}
+	}
+
 	converged := false
 	for iter := u32(0); iter < 64; iter++ {
 		changed := false
-		for rel := u32(0); rel < fn.BlockCount; rel++ {
-			blk := m.Blocks[fn.BlockStart+rel]
-			for ii := u32(0); ii < blk.InstCount; ii++ {
-				idx := blk.InstStart + ii
-				ins := m.Insts[idx]
-				op := ins.Op
+		var stepLimit usize = activeCnt
+		if !useActive {
+			stepLimit = 0
+			for rel := u32(0); rel < fn.BlockCount; rel++ {
+				stepLimit += usize(m.Blocks[fn.BlockStart+rel].InstCount)
+			}
+		}
+		var curRel u32 = 0
+		var curII u32 = 0
+		for si := usize(0); si < stepLimit; si++ {
+			var idx u32 = 0
+			if useActive {
+				idx = st.ActiveInsts[si]
+			} else {
+				for curRel < fn.BlockCount && curII >= m.Blocks[fn.BlockStart+curRel].InstCount {
+					curRel++
+					curII = 0
+				}
+				if curRel >= fn.BlockCount { break }
+				idx = m.Blocks[fn.BlockStart+curRel].InstStart + curII
+				curII++
+			}
+			ins := m.Insts[idx]
+			op := ins.Op
 
 				if op == ir.OpCopy || op == ir.OpCast || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatData || op == ir.OpIndexAddr {
 					db, okD := valBase(ins.Dst)
@@ -1244,7 +1308,6 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 						}
 					}
 				}
-			}
 		}
 
 		// Transitive escape propagation through local FieldPts: if object `o` escapes, everything stored in `o`'s fields escapes too!
