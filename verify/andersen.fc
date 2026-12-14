@@ -45,7 +45,7 @@ func (s const *PtsSet) Has(bit u32) bool {
 	if usize(bit) >= ir.MaxAllocs {
 		return false
 	}
-	return (s.W[usize(bit>>6)] & (u64(1) << u64(bit&63))) != 0
+	return (s.W[bit>>6] & (u64(1) << u64(bit&63))) != 0
 }
 
 func (s *PtsSet) UnionFrom(other const *PtsSet) bool {

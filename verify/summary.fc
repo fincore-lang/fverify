@@ -564,7 +564,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 	findParamField := func(p u8, off u32) u32 {
 		for fo := usize(0); fo < fieldOffCnt; fo++ {
 			if fieldOffs[fo] == off {
-				return paramFieldObj[usize(p)][fo]
+				return paramFieldObj[p][fo]
 			}
 		}
 		return 0
@@ -840,7 +840,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 											// Whole-struct store to base param also writes into all tracked field sub-objects
 											p := st.LocalObjParam[o]
 											for fo := usize(0); fo < fieldOffCnt; fo++ {
-												sub := paramFieldObj[usize(p)][fo]
+												sub := paramFieldObj[p][fo]
 												if sub != 0 && wbUnion(st.WorkBits[:], fldBase(sub), sb, stride) { changed = true }
 											}
 											if markEscFromVal(srcV, SE_EscParam|SE_NonLIFO, 0, p, false, true) { changed = true }
@@ -1068,7 +1068,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 			if st.LocalObjKind[o] == 1 {
 				p := st.LocalObjParam[o]
 				for fo := usize(0); fo < fieldOffCnt; fo++ {
-					sub := paramFieldObj[usize(p)][fo]
+					sub := paramFieldObj[p][fo]
 					if sub != 0 {
 						if (st.LocalObjEsc[sub] & ef) != ef { st.LocalObjEsc[sub] |= ef; changed = true }
 						if (st.LocalObjRetM[sub] & rm) != rm { st.LocalObjRetM[sub] |= rm; changed = true }
