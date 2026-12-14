@@ -123,6 +123,11 @@ type SummaryState struct {
 	IndirectCount   u32
 	IndirectKnown   [ir.MaxInsts]bool // true if InstIdx has complete target list in IndirectHints
 	SiteAtInst      [ir.MaxInsts]i32  // InstIdx -> index in Sites (-1 if none)
+	SiteTracked     [ir.MaxInsts]bool // true for every non-inert alloc site (zero capacity ceiling across full ir.Module!)
+	SiteEsc         [ir.MaxInsts]u16  // SE_* flags keyed directly by InstIdx
+	SiteRetM        [ir.MaxInsts]u8   // return-slot mask keyed directly by InstIdx
+	SiteParM        [ir.MaxInsts]u8   // param-store mask keyed directly by InstIdx
+	TotalSites      u32               // total tracked sites across module (including beyond MaxSummarySites)
 
 	// CSR Call Graph & Iterative Tarjan SCC work arrays
 	EdgeHead        [ir.MaxFuncs]i32
@@ -141,6 +146,7 @@ type SummaryState struct {
 	LocalToVal      [MaxLocalVals]u32 // compact local index -> ValueID (for O(localValCnt) cleanup!)
 	InstToObj       [MaxLocalVals]u32 // compact local value index -> localObj ID
 	LocalSiteIdx    [MaxLocalObjs]i32 // localObj -> index in Sites (-1 if param/fresh/special)
+	LocalSiteInst   [MaxLocalObjs]u32 // localObj -> InstIdx (0xFFFFFFFF if none)
 	LocalObjKind    [MaxLocalObjs]u8  // 1=param, 2=localAlloc, 3=callFresh, 4=global, 5=static, 6=unknown, 7=paramField
 	LocalObjParam   [MaxLocalObjs]u8  // param index if kind==1 or kind==7
 	LocalObjParent  [MaxLocalObjs]u32 // parent localObj if kind==7
@@ -151,11 +157,40 @@ type SummaryState struct {
 	LocalObjInter   [MaxLocalObjs]bool // true if derived via interior pointer (FieldAddr/IndexAddr)
 	ValIsInterior   [MaxLocalVals]bool
 	ValIsGlobAddr   [MaxLocalVals]bool
-	ValRetCallSite  [MaxLocalVals]i32 // localVal -> local call index (-1 if none)
+	ValAllocaUsed   [MaxLocalVals]bool // true if local value is used outside pure scalar load/store/zeroinit target
+	ValRetCallSite  [MaxLocalVals]i32  // localVal -> local call index (-1 if none)
+}
+
+func isPureScalarAllocType(tid u32) bool {
+	return tid >= ir.TyBool && tid <= ir.TyF64
+}
+
+// SiteSummaryAt returns the converged escape summary for any allocation instruction `idx`
+// in `m`, without any fixed global site-table ceiling.
+func (st const *SummaryState) SiteSummaryAt(m const *ir.Module, idx u32) (SiteSummary, bool) {
+	if usize(idx) >= ir.MaxInsts || !st.SiteTracked[idx] {
+		return SiteSummary{}, false
+	}
+	if ssi := st.SiteAtInst[idx]; ssi >= 0 && u32(ssi) < st.SiteCount {
+		return st.Sites[u32(ssi)], true
+	}
+	var aid u32 = 0
+	if idx < m.InstCount {
+		ins := m.Insts[idx]
+		if ins.Op == ir.OpAlloca || ins.Op == ir.OpAllocLinear { aid = ins.A } else if ins.Op == ir.OpRegionAlloc { aid = ins.C }
+	}
+	return SiteSummary{
+		InstIdx:     idx,
+		AllocID:     aid,
+		EscapeFlags: st.SiteEsc[idx],
+		RetSlotMask: st.SiteRetM[idx],
+		ParamMask:   st.SiteParM[idx],
+	}, true
 }
 
 func (st *SummaryState) Reset(m const *ir.Module) {
 	st.SiteCount = 0
+	st.TotalSites = 0
 	st.SiteOverflow = false
 	st.SCCCount = 0
 	st.MaxSCCSize = 0
@@ -175,6 +210,10 @@ func (st *SummaryState) Reset(m const *ir.Module) {
 	}
 	for i := u32(0); i < m.InstCount && usize(i) < ir.MaxInsts; i++ {
 		st.SiteAtInst[i] = -1
+		st.SiteTracked[i] = false
+		st.SiteEsc[i] = 0
+		st.SiteRetM[i] = 0
+		st.SiteParM[i] = 0
 	}
 }
 
@@ -428,14 +467,15 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 	pCnt := fn.ParamCount
 	if usize(pCnt) > MaxSumParams { pCnt = u32(MaxSumParams) }
 	objCnt := ObjFirstP + pCnt
-	st.LocalObjKind[ObjGlobal] = 4; st.LocalSiteIdx[ObjGlobal] = -1
-	st.LocalObjKind[ObjStatic] = 5; st.LocalSiteIdx[ObjStatic] = -1
-	st.LocalObjKind[ObjUnknown] = 6; st.LocalSiteIdx[ObjUnknown] = -1
+	st.LocalObjKind[ObjGlobal] = 4; st.LocalSiteIdx[ObjGlobal] = -1; st.LocalSiteInst[ObjGlobal] = 0xFFFFFFFF
+	st.LocalObjKind[ObjStatic] = 5; st.LocalSiteIdx[ObjStatic] = -1; st.LocalSiteInst[ObjStatic] = 0xFFFFFFFF
+	st.LocalObjKind[ObjUnknown] = 6; st.LocalSiteIdx[ObjUnknown] = -1; st.LocalSiteInst[ObjUnknown] = 0xFFFFFFFF
 	for p := u32(0); p < pCnt; p++ {
 		oid := ObjFirstP + p
 		st.LocalObjKind[oid] = 1
 		st.LocalObjParam[oid] = u8(p)
 		st.LocalSiteIdx[oid] = -1
+		st.LocalSiteInst[oid] = 0xFFFFFFFF
 		st.LocalObjEsc[oid] = 0
 		st.LocalObjRetM[oid] = 0
 		st.LocalObjParM[oid] = 0
@@ -460,7 +500,56 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		st.InstToObj[i] = 0
 		st.ValIsInterior[i] = false
 		st.ValIsGlobAddr[i] = false
+		st.ValAllocaUsed[i] = false
 		st.ValRetCallSite[i] = -1
+	}
+
+	// Sound intra-procedural pre-scan: identify local values whose address is ever used
+	// outside pure-scalar OpLoad/OpStore/OpZeroInit targets. Pure scalar stack slots
+	// (OpAlloca with A==0, scalar TypeID, and no address escape or non-scalar store)
+	// cannot hold pointers or alias any memory, so skipping them is an exact equivalence.
+	markUsedVal := func(v u32) {
+		if v == 0 || usize(v) >= ir.MaxVals { return }
+		if lv := st.ValToLocal[v]; lv >= 0 && usize(lv) < valSpan {
+			st.ValAllocaUsed[usize(lv)] = true
+		}
+	}
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			op := ins.Op
+			if op == ir.OpLoad {
+				if !isPureScalarAllocType(ins.TypeID) { markUsedVal(ins.A) }
+			} else if op == ir.OpStore {
+				if !isPureScalarAllocType(ins.TypeID) { markUsedVal(ins.A) }
+				markUsedVal(ins.B)
+			} else if op == ir.OpZeroInit {
+				if ins.Aux != 0 { markUsedVal(ins.B) }
+			} else if op == ir.OpCall || op == ir.OpCallIndirect {
+				if op == ir.OpCallIndirect { markUsedVal(ins.A) }
+				for ai := u32(0); ai < ins.C && ins.B+ai < m.ArgCount; ai++ {
+					markUsedVal(m.Args[ins.B+ai])
+				}
+			} else if op == ir.OpReturn {
+				if ins.Aux == 1 {
+					markUsedVal(ins.A)
+				} else if ins.Aux > 1 {
+					for ai := u32(0); ai < ins.B && ins.A+ai < m.ArgCount; ai++ {
+						markUsedVal(m.Args[ins.A+ai])
+					}
+				}
+			} else if op == ir.OpSyscall {
+				markUsedVal(ins.A)
+				for ai := u32(0); ai < ins.C && ins.B+ai < m.ArgCount; ai++ {
+					markUsedVal(m.Args[ins.B+ai])
+				}
+			} else if op != ir.OpNop && op != ir.OpBr && op != ir.OpLoc && op != ir.OpConstInt && op != ir.OpConstFloat && op != ir.OpConstBytes && op != ir.OpAddrGlobal && op != ir.OpFuncAddr && op != ir.OpAlloca && op != ir.OpAllocLinear && op != ir.OpRegionAlloc && op != ir.OpRegionEnter && op != ir.OpRegionExit {
+				markUsedVal(ins.A)
+				markUsedVal(ins.B)
+				markUsedVal(ins.C)
+			}
+		}
 	}
 
 	for rel := u32(0); rel < fn.BlockCount && !budgetHit; rel++ {
@@ -473,6 +562,9 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 			dlv := st.ValToLocal[ins.Dst]
 			if dlv < 0 { continue }
 			if op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionAlloc {
+				if op == ir.OpAlloca && ins.A == 0 && isPureScalarAllocType(ins.TypeID) && !st.ValAllocaUsed[usize(dlv)] {
+					continue
+				}
 				if usize(objCnt) >= MaxLocalObjs {
 					budgetHit = true; break
 				}
@@ -484,19 +576,28 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				st.LocalObjParM[oid] = 0
 				st.LocalObjInter[oid] = false
 				st.LocalSiteIdx[oid] = -1
+				st.LocalSiteInst[oid] = 0xFFFFFFFF
 				if recordSites {
+					var aid u32 = 0
+					if op == ir.OpAlloca || op == ir.OpAllocLinear { aid = ins.A } else { aid = ins.C }
+					if usize(idx) < ir.MaxInsts {
+						st.SiteTracked[idx] = true
+						st.SiteEsc[idx] = 0
+						st.SiteRetM[idx] = 0
+						st.SiteParM[idx] = 0
+						st.LocalSiteInst[oid] = idx
+						st.TotalSites++
+					} else {
+						st.SiteOverflow = true
+					}
 					if usize(st.SiteCount) < MaxSummarySites {
 						sIdx := st.SiteCount
 						st.SiteCount++
-						var aid u32 = 0
-						if op == ir.OpAlloca || op == ir.OpAllocLinear { aid = ins.A } else { aid = ins.C }
 						st.Sites[sIdx] = SiteSummary{FuncID: fi, InstIdx: idx, AllocID: aid}
 						st.LocalSiteIdx[oid] = i32(sIdx)
 						if usize(idx) < ir.MaxInsts {
 							st.SiteAtInst[idx] = i32(sIdx)
 						}
-					} else {
-						st.SiteOverflow = true
 					}
 				}
 				st.InstToObj[usize(dlv)] = oid
@@ -512,6 +613,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				st.LocalObjParM[oid] = 0
 				st.LocalObjInter[oid] = false
 				st.LocalSiteIdx[oid] = -1
+				st.LocalSiteInst[oid] = 0xFFFFFFFF
 				st.InstToObj[usize(dlv)] = oid
 				st.ValRetCallSite[usize(dlv)] = i32(idx)
 			}
@@ -557,6 +659,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				st.LocalObjParM[oid] = 0
 				st.LocalObjInter[oid] = true
 				st.LocalSiteIdx[oid] = -1
+				st.LocalSiteInst[oid] = 0xFFFFFFFF
 				paramFieldObj[p][fo] = oid
 			}
 		}
@@ -1128,6 +1231,11 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					}
 				}
 				if recordSites {
+					if instIdx := st.LocalSiteInst[o]; usize(instIdx) < ir.MaxInsts {
+						st.SiteEsc[instIdx] = ef
+						st.SiteRetM[instIdx] = rm
+						st.SiteParM[instIdx] = pm
+					}
 					if si := st.LocalSiteIdx[o]; si >= 0 && u32(si) < st.SiteCount {
 						st.Sites[u32(si)].EscapeFlags = ef
 						st.Sites[u32(si)].RetSlotMask = rm
@@ -1203,11 +1311,12 @@ func SolveSummaries(m const *ir.Module, st *SummaryState) {
 // the legacy whole-program AndersenState on every tracked allocation site in `m`.
 func CrossCheckSummariesVsAndersen(m const *ir.Module, andSt const *AndersenState, sumSt const *SummaryState) CrossCheckReport {
 	var rep CrossCheckReport
-	for si := u32(0); si < sumSt.SiteCount; si++ {
-		ss := sumSt.Sites[si]
-		if ss.AllocID == 0 || ss.AllocID >= m.AllocCount { continue }
+	for a := u32(1); a < m.AllocCount && usize(a) < ir.MaxAllocs; a++ {
+		idx := m.Allocs[a].InstIdx
+		ss, ok := sumSt.SiteSummaryAt(m, idx)
+		if !ok { continue }
 		rep.SitesChecked++
-		af := m.Allocs[ss.AllocID].Flags
+		af := m.Allocs[a].Flags
 		andEsc := (af & (ir.AFEscapesRet | ir.AFEscapesParam | ir.AFEscapesGlob | ir.AFEscapesFiber | ir.AFNonLIFO)) != 0
 		sumEsc := (ss.EscapeFlags & (SE_EscRet | SE_EscParam | SE_EscGlobal | SE_EscFiber | SE_EscUnknown | SE_NonLIFO)) != 0
 		if andEsc == sumEsc {

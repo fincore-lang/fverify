@@ -696,3 +696,78 @@ func TestComposableProofPathEvidenceJSONAndGate(t *testing.T) {
 		t.Error("domination gate must fail when proof path witness is tampered")
 	}
 }
+
+func TestCompositionalSummaryUnboundedSitesAndInertAllocaSkip(t *testing.T) {
+	// 1. Over 9,000 allocation sites (exceeding legacy MaxSummarySites=8192) must never set SiteOverflow!
+	m.Reset("unbounded_sites", ir.LayoutX64())
+	gSink := m.AddGlobal("g_sink_9k", ir.TyRawPtr, ir.AddrGeneric, true, false)
+	empty := [0]u32{}
+	var lastEscInst u32 = 0
+	var lastLocalInst u32 = 0
+	for fi := u32(0); fi < 1000; fi++ {
+		f := m.AddFunc("fn9k", empty[:], ir.TyVoid)
+		b := m.AddBlock(f, ir.HintNone)
+		c8 := m.EmitConstInt(b, ir.TyI64, 8)
+		for k := u32(0); k < 9; k++ {
+			instIdx := m.InstCount
+			v := m.NewVal(ir.TyRawPtr)
+			m.Emit(b, ir.Inst{Op: ir.OpAllocLinear, Dst: v, TypeID: ir.TyRawPtr, A: 0, B: c8})
+			if fi == 999 && k == 7 {
+				ga := m.NewVal(ir.TyRawPtr)
+				m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: ga, TypeID: ir.TyRawPtr, A: gSink})
+				m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: ga, B: v})
+				lastEscInst = instIdx
+			}
+			if fi == 999 && k == 8 {
+				lastLocalInst = instIdx
+			}
+		}
+		m.Emit(b, ir.Inst{Op: ir.OpReturn, Aux: 0})
+	}
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged || sumSt.AnyBudgetHit || sumSt.SiteOverflow || sumSt.TotalSites != 9000 {
+		t.Error("9,000 sites must converge with SiteOverflow=false and TotalSites=9000")
+	}
+	ssEsc, okE := sumSt.SiteSummaryAt(&m, lastEscInst)
+	ssLoc, okL := sumSt.SiteSummaryAt(&m, lastLocalInst)
+	if !okE || (ssEsc.EscapeFlags & verify.SE_EscGlobal) == 0 {
+		t.Error("SiteSummaryAt beyond 8192 must still prove SE_EscGlobal accurately")
+	}
+	if !okL || ssLoc.EscapeFlags != 0 {
+		t.Error("SiteSummaryAt beyond 8192 must still prove non-escaping site accurately")
+	}
+
+	// 2. Pure scalar OpAlloca (A==0, never address-taken) is skipped, while pointer-holding OpAlloca still tracks escape!
+	m.Reset("inert_alloca", ir.LayoutX64())
+	f := m.AddFunc("f", empty[:], ir.TyRawPtr)
+	b := m.AddBlock(f, ir.HintNone)
+	for k := u32(0); k < 20; k++ {
+		sc := m.NewVal(ir.TyRawPtr)
+		m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: sc, TypeID: ir.TyI64, A: 0})
+		m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: sc, B: m.EmitConstInt(b, ir.TyI64, i64(k))})
+		ld := m.NewVal(ir.TyI64)
+		m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: ld, TypeID: ir.TyI64, A: sc})
+	}
+	// Pointer-holding stack slot relays a fresh allocation to return!
+	pSlot := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: pSlot, TypeID: ir.TyRawPtr, A: 0})
+	c16 := m.EmitConstInt(b, ir.TyI64, 16)
+	allocIdx := m.InstCount
+	heapV := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAllocLinear, Dst: heapV, TypeID: ir.TyRawPtr, A: 0, B: c16})
+	m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: pSlot, B: heapV})
+	retV := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: retV, TypeID: ir.TyRawPtr, A: pSlot})
+	m.EmitRet(b, retV)
+
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged || sumSt.TotalSites != 2 {
+		t.Error("20 pure scalar OpAllocas must be skipped leaving only pSlot + heapV (TotalSites==2)")
+	}
+	ssH, okH := sumSt.SiteSummaryAt(&m, allocIdx)
+	if !okH || (ssH.EscapeFlags & verify.SE_EscRet) == 0 {
+		t.Error("pointer-holding OpAlloca must still soundly relay SE_EscRet")
+	}
+}
