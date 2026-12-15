@@ -78,7 +78,7 @@ func RunRustHornProphecy(m *ir.Module) u32 {
 									if def.A == props[pi].CurLoadV && def.B < m.ValCount && m.ValDefInst[def.B] > 0 {
 										cDef := m.Insts[m.ValDefInst[def.B]-1]
 										if cDef.Op == ir.OpConstInt && cDef.A < m.ConstCount {
-											d := m.Consts[cDef.A]
+											d := m.Const(cDef.A)
 											if def.Aux == ir.BinSub { d = -d }
 											props[pi].Delta += d
 											props[pi].HasDelta = true

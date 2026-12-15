@@ -1179,7 +1179,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
 						defIns := m.Insts[m.ValDefInst[ins.A]-1]
 						if defIns.Op == ir.OpConstInt && defIns.A < m.ConstCount {
-							trap := m.Consts[defIns.A]
+							trap := m.Const(defIns.A)
 							if trap == 1 || trap == 2 || trap == 20 || trap == 44 || trap == 80 || trap == 82 || trap == 83 || trap == 84 || trap == 87 || trap == 90 || trap == 257 {
 								sysEff = PE_Read
 							}

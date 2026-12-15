@@ -44,7 +44,7 @@ func blConstVal(m const *ir.Module, vid u32) (i64, bool) {
 		}
 		ins := m.Insts[m.ValDefInst[cur]-1]
 		if ins.Op == ir.OpConstInt && ins.A < m.ConstCount {
-			return m.Consts[ins.A], true
+			return m.Const(ins.A), true
 		}
 		if ins.Op == ir.OpCopy && ins.A != 0 && ins.A != cur {
 			cur = ins.A

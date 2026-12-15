@@ -228,7 +228,7 @@ func RunLinearAndTermination(m *ir.Module) {
 					if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
 						defIns := m.Insts[m.ValDefInst[ins.A]-1]
 						if defIns.Op == ir.OpConstInt && defIns.A < m.ConstCount {
-							trap := m.Consts[defIns.A]
+							trap := m.Const(defIns.A)
 							if trap == 0 || trap == 1 || trap == 2 || trap == 3 || trap == 257 {
 								fn.CapMask |= ir.CapFS
 							} else if trap == 41 || trap == 42 || trap == 43 || trap == 49 || trap == 50 || trap == 288 {
@@ -246,7 +246,7 @@ func RunLinearAndTermination(m *ir.Module) {
 								fdVal := m.Args[ins.B]
 								if fdVal < m.ValCount && m.ValDefInst[fdVal] > 0 {
 									fdDef := m.Insts[m.ValDefInst[fdVal]-1]
-									if fdDef.Op == ir.OpConstInt && fdDef.A < m.ConstCount && m.Consts[fdDef.A] < 0 {
+									if fdDef.Op == ir.OpConstInt && fdDef.A < m.ConstCount && m.Const(fdDef.A) < 0 {
 										m.LinearBugs++
 										m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-E010] syscall contract violated: negative file descriptor")
 									}

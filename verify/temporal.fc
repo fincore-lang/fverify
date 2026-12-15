@@ -28,7 +28,7 @@ func RunTemporalChecks(m *ir.Module) {
 						// Check if statically proven false
 						if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
 							def := m.Insts[m.ValDefInst[ins.A]-1]
-							if def.Op == ir.OpConstInt && def.A < m.ConstCount && m.Consts[def.A] == 0 {
+							if def.Op == ir.OpConstInt && def.A < m.ConstCount && m.Const(def.A) == 0 {
 								m.TemporalViolations++
 								m.Strings.AddError(ins.File, ins.Line, 0, "[FMIR-T001] TLA+ safety invariant violated (constant false)")
 							}

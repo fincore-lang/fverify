@@ -26,7 +26,7 @@ func buildBVExpr(m const *ir.Module, bmc *bv.BMCCtx, valID u32, p0 u32, p1 u32, 
 	if m.ValDefInst[valID] == 0 { return bv.BV{}, false }
 	ins := m.Insts[m.ValDefInst[valID]-1]
 	if ins.Op == ir.OpConstInt && ins.A < m.ConstCount {
-		return bmc.Const(width, u64(m.Consts[ins.A])), true
+		return bmc.Const(width, u64(m.Const(ins.A))), true
 	}
 	if ins.Op == ir.OpCopy {
 		return buildBVExpr(m, bmc, ins.A, p0, p1, bv0, bv1, width, depth-1)

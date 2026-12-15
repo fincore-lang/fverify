@@ -144,7 +144,7 @@ func RunVRange(m *ir.Module, vr *VRangeState) {
 				op := ins.Op
 
 				if op == ir.OpConstInt && ins.A < m.ConstCount {
-					c := m.Consts[ins.A]
+					c := m.Const(ins.A)
 					vr.Lat.MeetInt(ins.Dst, c, c)
 				} else if op == ir.OpConstFloat && ins.A < m.FloatCount {
 					iv := crown.Const(m.FloatConsts[ins.A])
