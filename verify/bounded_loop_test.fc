@@ -1,0 +1,144 @@
+package verify_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
+)
+
+var blMod ir.Module
+
+// Helper: builds a canonical bounded loop function:
+//   slot := initVal; for i := slot; i <op> bound; slot = i +/- step { body }
+func buildTestLoopMod(mod *ir.Module, initVal i64, boundVal i64, cmpOp u8, stepOp u8, stepVal i64, arrLen u32, extraStore bool) (u32, u32, u32) {
+	mod.Reset("bl_test", ir.LayoutX64())
+	arrTy := mod.Types.InternArray(ir.TyI64, arrLen)
+	arrPtrTy := mod.Types.InternPtr(arrTy, ir.AddrGeneric, false)
+	var params [1]u32
+	params[0] = arrPtrTy
+	fid := mod.AddFunc("test_loop", params[:], ir.TyVoid)
+	arrP := mod.FuncParamVal(fid, 0)
+
+	bEntry := mod.AddBlock(fid, ir.HintNone)
+	bHdr := mod.AddBlock(fid, ir.HintLoopHeader)
+	bBody := mod.AddBlock(fid, ir.HintNone)
+	bExit := mod.AddBlock(fid, ir.HintNone)
+
+	// Entry: slot = initVal
+	slot := mod.NewVal(ir.TyRawPtr)
+	mod.Emit(bEntry, ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: ir.TyI64})
+	cInit := mod.NewVal(ir.TyI64)
+	mod.Emit(bEntry, ir.Inst{Op: ir.OpConstInt, Dst: cInit, TypeID: ir.TyI64, A: mod.AddConst(initVal)})
+	mod.Emit(bEntry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: cInit})
+	cBound := mod.NewVal(ir.TyI64)
+	mod.Emit(bEntry, ir.Inst{Op: ir.OpConstInt, Dst: cBound, TypeID: ir.TyI64, A: mod.AddConst(boundVal)})
+	mod.Emit(bEntry, ir.Inst{Op: ir.OpBr, A: bHdr})
+
+	// Header: i = load(slot); cond = cmp(i, bound); CondBr(cond, bBody, bExit)
+	iHdr := mod.NewVal(ir.TyI64)
+	mod.Emit(bHdr, ir.Inst{Op: ir.OpLoad, Dst: iHdr, TypeID: ir.TyI64, A: slot})
+	cond := mod.NewVal(ir.TyBool)
+	cmpIdx := mod.InstCount
+	mod.Emit(bHdr, ir.Inst{Op: ir.OpCmp, Aux: cmpOp, Dst: cond, TypeID: ir.TyBool, A: iHdr, B: cBound})
+	mod.Emit(bHdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: bBody, C: bExit})
+
+	// Body: ptr = IndexAddr(arrP, load(slot)); slot = load(slot) +/- step
+	iBody := mod.NewVal(ir.TyI64)
+	mod.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: iBody, TypeID: ir.TyI64, A: slot})
+	elemP := mod.NewVal(ir.TyRawPtr)
+	idxAddrInst := mod.InstCount
+	mod.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: elemP, TypeID: ir.TyRawPtr, A: arrP, B: iBody, C: 8})
+	cStep := mod.NewVal(ir.TyI64)
+	mod.Emit(bBody, ir.Inst{Op: ir.OpConstInt, Dst: cStep, TypeID: ir.TyI64, A: mod.AddConst(stepVal)})
+	nextI := mod.NewVal(ir.TyI64)
+	stepInst := mod.InstCount
+	mod.Emit(bBody, ir.Inst{Op: ir.OpBinary, Aux: stepOp, Dst: nextI, TypeID: ir.TyI64, A: iBody, B: cStep})
+	mod.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: nextI})
+	if extraStore {
+		mod.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: cInit})
+	}
+	mod.Emit(bBody, ir.Inst{Op: ir.OpBr, A: bHdr})
+
+	mod.Emit(bExit, ir.Inst{Op: ir.OpReturn, Aux: 0})
+	return cmpIdx, stepInst, idxAddrInst
+}
+
+func TestBoundedLoopIncreasingArrayBCE(t *testing.T) {
+	cmpIdx, stepIdx, idxAddrInst := buildTestLoopMod(&blMod, 0, 16, ir.CmpSLt, ir.BinAdd, 1, 16, false)
+	res := verify.RunBoundedLoopFastPath(&blMod)
+	t.Assert(res.TerminatingLoops == 1 && res.EliminatedBoundsChecks == 1 && res.RejectedWrapOrComplex == 0, "expected 1 terminating loop and 1 BCE")
+	t.Assert((blMod.Insts[cmpIdx].ProofFlags&ir.PFMonotonic) != 0, "expected PFMonotonic on header cmp")
+	t.Assert((blMod.Insts[stepIdx].ProofFlags&ir.PFMonotonic) != 0, "expected PFMonotonic on step add")
+	t.Assert((blMod.Insts[idxAddrInst].ProofFlags&ir.PFInBounds) != 0, "expected PFInBounds on array IndexAddr")
+}
+
+func TestBoundedLoopSliceLenBCE(t *testing.T) {
+	blMod.Reset("bl_slice", ir.LayoutX64())
+	sliceTy := blMod.Types.InternSlice(ir.TyI64)
+	var params [1]u32
+	params[0] = sliceTy
+	fid := blMod.AddFunc("slice_loop", params[:], ir.TyVoid)
+	sVal := blMod.FuncParamVal(fid, 0)
+
+	bEntry := blMod.AddBlock(fid, ir.HintNone)
+	bHdr := blMod.AddBlock(fid, ir.HintLoopHeader)
+	bBody := blMod.AddBlock(fid, ir.HintNone)
+	bExit := blMod.AddBlock(fid, ir.HintNone)
+
+	slot := blMod.NewVal(ir.TyRawPtr)
+	blMod.Emit(bEntry, ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: ir.TyI64})
+	c0 := blMod.NewVal(ir.TyI64)
+	blMod.Emit(bEntry, ir.Inst{Op: ir.OpConstInt, Dst: c0, TypeID: ir.TyI64, A: blMod.AddConst(0)})
+	blMod.Emit(bEntry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: c0})
+	sLen := blMod.NewVal(ir.TyI64)
+	blMod.Emit(bEntry, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: sLen, TypeID: ir.TyI64, A: sVal})
+	sData := blMod.NewVal(ir.TyRawPtr)
+	blMod.Emit(bEntry, ir.Inst{Op: ir.OpFatData, Dst: sData, TypeID: ir.TyRawPtr, A: sVal})
+	blMod.Emit(bEntry, ir.Inst{Op: ir.OpBr, A: bHdr})
+
+	iHdr := blMod.NewVal(ir.TyI64)
+	blMod.Emit(bHdr, ir.Inst{Op: ir.OpLoad, Dst: iHdr, TypeID: ir.TyI64, A: slot})
+	cond := blMod.NewVal(ir.TyBool)
+	blMod.Emit(bHdr, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: cond, TypeID: ir.TyBool, A: iHdr, B: sLen})
+	blMod.Emit(bHdr, ir.Inst{Op: ir.OpCondBr, A: cond, B: bBody, C: bExit})
+
+	iBody := blMod.NewVal(ir.TyI64)
+	blMod.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: iBody, TypeID: ir.TyI64, A: slot})
+	ep := blMod.NewVal(ir.TyRawPtr)
+	idxAddrInst := blMod.InstCount
+	blMod.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: sData, B: iBody, C: 8})
+	c1 := blMod.NewVal(ir.TyI64)
+	blMod.Emit(bBody, ir.Inst{Op: ir.OpConstInt, Dst: c1, TypeID: ir.TyI64, A: blMod.AddConst(1)})
+	ni := blMod.NewVal(ir.TyI64)
+	blMod.Emit(bBody, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: ni, TypeID: ir.TyI64, A: iBody, B: c1})
+	blMod.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: ni})
+	blMod.Emit(bBody, ir.Inst{Op: ir.OpBr, A: bHdr})
+
+	blMod.Emit(bExit, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	res := verify.RunBoundedLoopFastPath(&blMod)
+	t.Assert(res.TerminatingLoops == 1 && res.EliminatedBoundsChecks == 1, "expected 1 terminating slice loop and 1 BCE")
+	t.Assert((blMod.Insts[idxAddrInst].ProofFlags&ir.PFInBounds) != 0, "expected PFInBounds on slice IndexAddr")
+}
+
+func TestBoundedLoopDecreasingTermination(t *testing.T) {
+	cmpIdx, stepIdx, _ := buildTestLoopMod(&blMod, 10, 0, ir.CmpSGt, ir.BinSub, 1, 16, false)
+	res := verify.RunBoundedLoopFastPath(&blMod)
+	t.Assert(res.TerminatingLoops == 1 && res.RejectedWrapOrComplex == 0, "expected 1 decreasing terminating loop")
+	t.Assert((blMod.Insts[cmpIdx].ProofFlags&ir.PFMonotonic) != 0, "expected PFMonotonic on header cmp")
+	t.Assert((blMod.Insts[stepIdx].ProofFlags&ir.PFMonotonic) != 0, "expected PFMonotonic on step sub")
+}
+
+func TestBoundedLoopRejectsWrapAndMultiStore(t *testing.T) {
+	// 1. Wrap-around hazard: i <= MaxI64 with step=2 must be rejected fail-closed.
+	_, _, idx1 := buildTestLoopMod(&blMod, 0, 9223372036854775807, ir.CmpSLe, ir.BinAdd, 2, 16, false)
+	r1 := verify.RunBoundedLoopFastPath(&blMod)
+	t.Assert(r1.TerminatingLoops == 0 && r1.EliminatedBoundsChecks == 0 && r1.RejectedWrapOrComplex == 1, "expected wrap-around loop rejected")
+	t.Assert((blMod.Insts[idx1].ProofFlags&ir.PFInBounds) == 0, "must not mark PFInBounds on rejected wrap-around loop")
+
+	// 2. Multiple stores to induction slot inside body must be rejected fail-closed.
+	_, _, idx2 := buildTestLoopMod(&blMod, 0, 8, ir.CmpSLt, ir.BinAdd, 1, 16, true)
+	r2 := verify.RunBoundedLoopFastPath(&blMod)
+	t.Assert(r2.TerminatingLoops == 0 && r2.EliminatedBoundsChecks == 0 && r2.RejectedWrapOrComplex == 1, "expected multi-store loop rejected")
+	t.Assert((blMod.Insts[idx2].ProofFlags&ir.PFInBounds) == 0, "must not mark PFInBounds on multi-store loop")
+}

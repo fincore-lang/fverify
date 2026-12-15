@@ -1,0 +1,357 @@
+// Fast-Path Monotonic Bounded-Loop Termination & BCE Verifier (`verify/bounded_loop.fc`).
+//
+// Roadmap 14.4: Directly proves termination and bounds-check elimination (BCE) for
+// canonical monotonic bounded loops (`i := lo; i < hi; i += step` or `i := hi; i > lo; i -= step`)
+// in O(instructions) time without invoking the heavy `fsolve` SAT/CHC solver.
+//
+// Fail-closed guarantees:
+//   - Requires a single unique monotonic `OpStore` to the induction slot inside the loop body.
+//   - Requires a strictly positive constant step (`step > 0`) with proven no wrap-around:
+//       * Increasing `i < bound`  with `step == 1` (since i < bound <= MaxI64 => i+1 <= MaxI64)
+//         or constant `bound <= MaxI64 - step`.
+//       * Increasing `i <= bound` requires constant `bound <= MaxI64 - step`.
+//       * Decreasing `i > bound`  with `step == 1` (since i > bound >= MinI64 => i-1 >= MinI64)
+//         or constant `bound >= MinI64 + step`.
+//       * Decreasing `i >= bound` requires constant `bound >= MinI64 + step`.
+//   - Requires loop-invariant bound (constant, function parameter, defined before header, or
+//     `OpFatMeta` length of an invariant slice).
+//   - BCE (`PFInBounds | PFNoPanic`) is only emitted when `init >= 0` and either:
+//       (a) `bound` is a constant `<= arrayLen` for a fixed-size `[N]T` base pointer, or
+//       (b) `bound` is `OpFatMeta(sliceVal)` and `base` is `OpFatData(sliceVal)` (same slice!).
+package verify pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	blMaxI64 i64 = 9223372036854775807
+	blMinI64 i64 = -9223372036854775807 - 1
+)
+
+type BoundedLoopResult struct {
+	LoopsScanned           u32
+	TerminatingLoops       u32
+	EliminatedBoundsChecks u32
+	RejectedWrapOrComplex  u32
+}
+
+func blConstVal(m const *ir.Module, vid u32) (i64, bool) {
+	cur := vid
+	for step := u32(0); step < 8; step++ {
+		if cur == 0 || cur >= m.ValCount || m.ValDefInst[cur] == 0 {
+			return 0, false
+		}
+		ins := m.Insts[m.ValDefInst[cur]-1]
+		if ins.Op == ir.OpConstInt && ins.A < m.ConstCount {
+			return m.Consts[ins.A], true
+		}
+		if ins.Op == ir.OpCopy && ins.A != 0 && ins.A != cur {
+			cur = ins.A
+			continue
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+func blValDefinedBefore(m const *ir.Module, fn ir.Func, vid u32, hdrRel u32) bool {
+	if vid == 0 || vid >= m.ValCount { return false }
+	// Function parameters are invariant across every loop in the function.
+	for pi := u32(0); pi < fn.ParamCount; pi++ {
+		if m.ParamVals[fn.ParamStart+pi] == vid { return true }
+	}
+	if m.ValDefInst[vid] == 0 { return false }
+	defIdx := m.ValDefInst[vid] - 1
+	// Constants are always invariant.
+	if m.Insts[defIdx].Op == ir.OpConstInt { return true }
+	// Check if defining instruction resides in a block strictly before hdrRel.
+	for rel := u32(0); rel < hdrRel && rel < fn.BlockCount; rel++ {
+		b := m.Blocks[fn.BlockStart+rel]
+		if defIdx >= b.InstStart && defIdx < b.InstStart+b.InstCount {
+			return true
+		}
+	}
+	return false
+}
+
+// blSliceOf returns the slice value ID if `vid` is `OpFatMeta(slice)` (isMeta=true)
+// or `OpFatData(slice)` (isMeta=false).
+func blSliceOf(m const *ir.Module, vid u32, isMeta bool) u32 {
+	cur := vid
+	for step := u32(0); step < 8; step++ {
+		if cur == 0 || cur >= m.ValCount || m.ValDefInst[cur] == 0 { return 0 }
+		ins := m.Insts[m.ValDefInst[cur]-1]
+		if isMeta && ins.Op == ir.OpFatMeta && ins.Aux == 0 { return ins.A }
+		if !isMeta && ins.Op == ir.OpFatData { return ins.A }
+		if ins.Op == ir.OpCopy && ins.A != 0 && ins.A != cur {
+			cur = ins.A
+			continue
+		}
+		return 0
+	}
+	return 0
+}
+
+// blLoadsSlot reports whether `vid` directly loads from `slotAlloca` (allowing copies).
+func blLoadsSlot(m const *ir.Module, vid u32, slotAlloca u32) bool {
+	cur := vid
+	for step := u32(0); step < 8; step++ {
+		if cur == 0 || cur >= m.ValCount || m.ValDefInst[cur] == 0 { return false }
+		ins := m.Insts[m.ValDefInst[cur]-1]
+		if ins.Op == ir.OpLoad && ins.A == slotAlloca && ins.B == 0 { return true }
+		if ins.Op == ir.OpCopy && ins.A != 0 && ins.A != cur {
+			cur = ins.A
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+// RunBoundedLoopFastPath scans all functions in `m` for canonical monotonic bounded
+// loops, proves termination without overflow/wrap-around, and eliminates proven-safe
+// bounds checks (`PFInBounds | PFNoPanic`) inside the loop body.
+func RunBoundedLoopFastPath(m *ir.Module) BoundedLoopResult {
+	res := BoundedLoopResult{}
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount < 2 { continue }
+
+		for hdrRel := u32(0); hdrRel < fn.BlockCount; hdrRel++ {
+			hdrBid := fn.BlockStart + hdrRel
+			hdr := m.Blocks[hdrBid]
+
+			// Identify loop header either by explicit HintLoopHeader or by a back-edge
+			// from some block latchRel >= hdrRel.
+			var latchRel u32 = 0
+			hasLatch := false
+			for rel := hdrRel; rel < fn.BlockCount; rel++ {
+				b := m.Blocks[fn.BlockStart+rel]
+				if b.InstCount == 0 { continue }
+				term := m.Insts[b.InstStart+b.InstCount-1]
+				if (term.Op == ir.OpBr && term.A == hdrBid) ||
+					(term.Op == ir.OpCondBr && (term.B == hdrBid || term.C == hdrBid)) {
+					latchRel = rel
+					hasLatch = true
+				}
+			}
+			if !hasLatch { continue }
+
+			res.LoopsScanned++
+
+			// 1. Header must end in OpCondBr(cond, bodyBid, exitBid).
+			if hdr.InstCount == 0 {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+			hdrTerm := m.Insts[hdr.InstStart+hdr.InstCount-1]
+			if hdrTerm.Op != ir.OpCondBr {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+			condVal := hdrTerm.A
+			bodyBid := hdrTerm.B
+			if condVal == 0 || condVal >= m.ValCount || m.ValDefInst[condVal] == 0 {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+			cmpIdx := m.ValDefInst[condVal] - 1
+			cmp := m.Insts[cmpIdx]
+			if cmp.Op != ir.OpCmp {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+
+			// Determine loop direction, strictness, induction load val, and bound val.
+			// Increasing: i < bound (strict) or i <= bound (inclusive)
+			// Decreasing: i > bound (strict) or i >= bound (inclusive)
+			isInc := false
+			isStrict := false
+			var indLoadVal u32 = 0
+			var boundVal u32 = 0
+
+			if cmp.Aux == ir.CmpSLt || cmp.Aux == ir.CmpULt {
+				isInc = true; isStrict = true; indLoadVal = cmp.A; boundVal = cmp.B
+			} else if cmp.Aux == ir.CmpSLe || cmp.Aux == ir.CmpULe {
+				isInc = true; isStrict = false; indLoadVal = cmp.A; boundVal = cmp.B
+			} else if cmp.Aux == ir.CmpSGt || cmp.Aux == ir.CmpUGt {
+				isInc = false; isStrict = true; indLoadVal = cmp.A; boundVal = cmp.B
+			} else if cmp.Aux == ir.CmpSGe || cmp.Aux == ir.CmpUGe {
+				isInc = false; isStrict = false; indLoadVal = cmp.A; boundVal = cmp.B
+			} else {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+
+			// Body block must be inside [hdrRel+1 .. latchRel].
+			if bodyBid <= hdrBid || bodyBid > fn.BlockStart+latchRel {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+
+			// 2. Induction variable must come from an OpLoad of a local OpAlloca slot.
+			if indLoadVal == 0 || indLoadVal >= m.ValCount || m.ValDefInst[indLoadVal] == 0 {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+			loadIns := m.Insts[m.ValDefInst[indLoadVal]-1]
+			if loadIns.Op != ir.OpLoad || loadIns.B != 0 || loadIns.A == 0 || loadIns.A >= m.ValCount {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+			slot := loadIns.A
+			if m.ValDefInst[slot] == 0 || m.Insts[m.ValDefInst[slot]-1].Op != ir.OpAlloca {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+
+			// 3. Bound must be loop-invariant (constant or defined before loop header, or
+			//    OpFatMeta of a slice defined before loop header).
+			boundConst, hasBoundConst := blConstVal(m, boundVal)
+			boundSlice := blSliceOf(m, boundVal, true)
+			boundInv := hasBoundConst || blValDefinedBefore(m, fn, boundVal, hdrRel) ||
+				(boundSlice != 0 && blValDefinedBefore(m, fn, boundSlice, hdrRel))
+			if !boundInv {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+
+			// 4. Find initial store to `slot` before header (optional for termination, required for BCE >= 0).
+			var initConst i64 = 0
+			hasInitConst := false
+			for rel := u32(0); rel < hdrRel; rel++ {
+				b := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < b.InstCount; ii++ {
+					ins := m.Insts[b.InstStart+ii]
+					if ins.Op == ir.OpStore && ins.A == slot && ins.C == 0 {
+						cv, ok := blConstVal(m, ins.B)
+						if ok {
+							initConst = cv
+							hasInitConst = true
+						} else {
+							hasInitConst = false
+						}
+					}
+				}
+			}
+
+			// 5. Scan loop body [hdrRel .. latchRel] for ALL stores to `slot`.
+			//    Fail-closed: there must be EXACTLY ONE store to `slot`, and it must be
+			//    a monotonic `slot = load(slot) +/- positive_const`.
+			var storeCount u32 = 0
+			var stepIdx u32 = 0
+			var stepConst i64 = 0
+			stepOk := false
+
+			for rel := hdrRel; rel <= latchRel && rel < fn.BlockCount; rel++ {
+				b := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < b.InstCount; ii++ {
+					idx := b.InstStart + ii
+					ins := m.Insts[idx]
+					if ins.Op == ir.OpStore && ins.A == slot && ins.C == 0 {
+						storeCount++
+						if storeCount > 1 { continue }
+						sv := ins.B
+						if sv == 0 || sv >= m.ValCount || m.ValDefInst[sv] == 0 { continue }
+						sIdx := m.ValDefInst[sv] - 1
+						sIns := m.Insts[sIdx]
+						if sIns.Op != ir.OpBinary { continue }
+						if isInc && sIns.Aux == ir.BinAdd {
+							if blLoadsSlot(m, sIns.A, slot) {
+								c, ok := blConstVal(m, sIns.B)
+								if ok && c > 0 { stepConst = c; stepIdx = sIdx; stepOk = true }
+							} else if blLoadsSlot(m, sIns.B, slot) {
+								c, ok := blConstVal(m, sIns.A)
+								if ok && c > 0 { stepConst = c; stepIdx = sIdx; stepOk = true }
+							}
+						} else if !isInc && sIns.Aux == ir.BinSub {
+							if blLoadsSlot(m, sIns.A, slot) {
+								c, ok := blConstVal(m, sIns.B)
+								if ok && c > 0 { stepConst = c; stepIdx = sIdx; stepOk = true }
+							}
+						}
+					}
+				}
+			}
+
+			if storeCount != 1 || !stepOk {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+
+			// 6. Fail-closed wrap-around safety proof for `i +/- stepConst`.
+			noWrap := false
+			if isInc {
+				if isStrict && stepConst == 1 {
+					// i < bound <= MaxI64 => i <= MaxI64 - 1 => i + 1 <= MaxI64 (never wraps!).
+					noWrap = true
+				} else if hasBoundConst && boundConst <= blMaxI64-stepConst {
+					noWrap = true
+				}
+			} else {
+				if isStrict && stepConst == 1 {
+					// i > bound >= MinI64 => i >= MinI64 + 1 => i - 1 >= MinI64 (never wraps!).
+					noWrap = true
+				} else if hasBoundConst && boundConst >= blMinI64+stepConst {
+					noWrap = true
+				}
+			}
+
+			if !noWrap {
+				res.RejectedWrapOrComplex++
+				continue
+			}
+
+			// Proven monotonic terminating loop without wrap-around!
+			res.TerminatingLoops++
+			m.AddProofFlags(fi, cmpIdx, ir.PassVRange, ir.PFMonotonic|ir.PFNoPanic)
+			m.AddProofFlags(fi, stepIdx, ir.PassVRange, ir.PFMonotonic|ir.PFNoPanic)
+
+			// 7. Fast-path Bounds-Check Elimination (BCE) in loop body [bodyRel .. latchRel].
+			//    Valid when increasing `0 <= init`, strict `i < bound` (or `i <= bound` with bound+1 <= len).
+			if isInc && hasInitConst && initConst >= 0 {
+				bodyRel := bodyBid - fn.BlockStart
+				for rel := bodyRel; rel <= latchRel && rel < fn.BlockCount; rel++ {
+					b := m.Blocks[fn.BlockStart+rel]
+					for ii := u32(0); ii < b.InstCount; ii++ {
+						idx := b.InstStart + ii
+						ins := m.Insts[idx]
+						if ins.Op == ir.OpIndexAddr && (ins.ProofFlags&ir.PFInBounds) == 0 && blLoadsSlot(m, ins.B, slot) {
+							inBounds := false
+							// Case A: Fixed-size array pointer *[N]T with constant bound.
+							if hasBoundConst && ins.A < m.ValCount {
+								baseTy := m.ValType[ins.A]
+								if m.Types.IsPtr(baseTy) {
+									elemTy := m.Types.Types[baseTy].A
+									if m.Types.IsValid(elemTy) && m.Types.Types[elemTy].Kind == ir.TKArray {
+										arrLen := i64(m.Types.Types[elemTy].B)
+										if (isStrict && boundConst <= arrLen) || (!isStrict && boundConst < arrLen) {
+											inBounds = true
+										}
+									}
+								}
+							}
+							// Case B: Slice data pointer `OpFatData(s)` indexed with `i < OpFatMeta(s)`.
+							if !inBounds && isStrict && boundSlice != 0 {
+								dataSlice := blSliceOf(m, ins.A, false)
+								if dataSlice != 0 && dataSlice == boundSlice {
+									inBounds = true
+								}
+							}
+							if inBounds {
+								m.AddProofFlags(fi, idx, ir.PassVRange, ir.PFInBounds|ir.PFNoPanic)
+								m.VRangeBCE++
+								res.EliminatedBoundsChecks++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	h := m.Fingerprint()
+	_ = m.RecordProofStep(ir.PassVRange, ir.ProofRefl, h, h, res.TerminatingLoops, res.EliminatedBoundsChecks)
+	return res
+}
