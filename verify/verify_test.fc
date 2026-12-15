@@ -869,3 +869,47 @@ func TestSummaryZeroInitAndSyscallReadWriteEffects(t *testing.T) {
 		t.Error("OpZeroInit must mark dst PE_Write")
 	}
 }
+
+func TestSummaryOver8ParamsAndRets(t *testing.T) {
+	// M6.2/M6.3: verify exact per-param/per-return summaries for >8 parameters (e.g. 10 params)
+	// and sound conservative HasUnknownEffect when exceeding MaxSumParams (16).
+	m.Reset("over8", ir.LayoutX64())
+	var ps10 [10]u32
+	for i := usize(0); i < 10; i++ { ps10[i] = ir.TyRawPtr }
+	f10 := m.AddFunc("ten_params", ps10[:], ir.TyRawPtr)
+	b10 := m.AddBlock(f10, ir.HintNone)
+	p8 := m.FuncParamVal(f10, 8)
+	p9 := m.FuncParamVal(f10, 9)
+	// Store p8 into *p9, then return p9
+	m.Emit(b10, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: p9, B: p8})
+	m.EmitRet(b10, p9)
+
+	// 18-param function exceeds MaxSumParams=16 -> must set conservative HasUnknownEffect (Flags & 1)
+	var ps18 [18]u32
+	for i := usize(0); i < 18; i++ { ps18[i] = ir.TyRawPtr }
+	f18 := m.AddFunc("eighteen_params", ps18[:], ir.TyVoid)
+	b18 := m.AddBlock(f18, ir.HintNone)
+	m.Emit(b18, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
+	sumSt.ClearIndirectHints(&m)
+	verify.SolveSummaries(&m, &sumSt)
+	if !sumSt.AllConverged {
+		t.Error("expected convergence for >8 param summaries")
+	}
+	s10 := sumSt.Summaries[f10]
+	if (s10.ParamRetMask[9] & 1) == 0 {
+		t.Error("param #9 returned in slot 0 must set ParamRetMask[9] bit 0")
+	}
+	if (s10.RetFromParam[0] & (u16(1) << 9)) == 0 {
+		t.Error("return slot 0 must record RetFromParam bit 9")
+	}
+	if (s10.ParamStoreToParam[8] & (u16(1) << 9)) == 0 {
+		t.Error("storing param #8 into *param #9 must set ParamStoreToParam[8] bit 9")
+	}
+	if (s10.Flags & 1) != 0 {
+		t.Error("10-param function must stay exact (no conservative HasUnknownEffect)")
+	}
+	if (sumSt.Summaries[f18].Flags & 1) == 0 {
+		t.Error("18-param function (>16) must conservatively set HasUnknownEffect")
+	}
+}

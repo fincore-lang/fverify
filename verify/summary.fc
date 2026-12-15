@@ -17,8 +17,8 @@ import (
 )
 
 const (
-	MaxSumParams    usize = 8
-	MaxSumRets      usize = 8
+	MaxSumParams    usize = 16
+	MaxSumRets      usize = 16
 	MaxSummarySites usize = 8192
 	MaxCallEdges    usize = 32768
 	MaxIndirectHint usize = 4096
@@ -58,11 +58,11 @@ type IndirectTarget struct {
 
 // FuncSummary holds the compositional transfer summary of a single function.
 type FuncSummary struct {
-	ParamEff          [MaxSumParams]u8 // PE_* flags
-	ParamRetMask      [MaxSumParams]u8 // bit r set => param p may flow into return slot r
-	ParamStoreToParam [MaxSumParams]u8 // bit q set => param p may be stored into reachable memory of param q
-	RetOrigin         [MaxSumRets]u8   // RO_* flags per return slot
-	RetFromParam      [MaxSumRets]u8   // bit p set => return slot r may alias param p
+	ParamEff          [MaxSumParams]u8  // PE_* flags
+	ParamRetMask      [MaxSumParams]u16 // bit r set => param p may flow into return slot r
+	ParamStoreToParam [MaxSumParams]u16 // bit q set => param p may be stored into reachable memory of param q
+	RetOrigin         [MaxSumRets]u8    // RO_* flags per return slot
+	RetFromParam      [MaxSumRets]u16   // bit p set => return slot r may alias param p
 	LocalObjCount     u16
 	WordStride        u16
 	RevisitCount      u16
@@ -91,8 +91,8 @@ type SiteSummary struct {
 	InstIdx     u32
 	AllocID     u32 // 0 if synthetic or beyond ir.MaxAllocs
 	EscapeFlags u16 // SE_* flags
-	RetSlotMask u8
-	ParamMask   u8
+	RetSlotMask u16
+	ParamMask   u16
 }
 
 // CrossCheckReport compares compositional summaries against legacy AndersenState.
@@ -127,8 +127,8 @@ type SummaryState struct {
 	SiteAtInst      [ir.MaxInsts]i32  // InstIdx -> index in Sites (-1 if none)
 	SiteTracked     [ir.MaxInsts]bool // true for every non-inert alloc site (zero capacity ceiling across full ir.Module!)
 	SiteEsc         [ir.MaxInsts]u16  // SE_* flags keyed directly by InstIdx
-	SiteRetM        [ir.MaxInsts]u8   // return-slot mask keyed directly by InstIdx
-	SiteParM        [ir.MaxInsts]u8   // param-store mask keyed directly by InstIdx
+	SiteRetM        [ir.MaxInsts]u16  // return-slot mask keyed directly by InstIdx
+	SiteParM        [ir.MaxInsts]u16  // param-store mask keyed directly by InstIdx
 	TotalSites      u32               // total tracked sites across module (including beyond MaxSummarySites)
 
 	// CSR Call Graph & Iterative Tarjan SCC work arrays
@@ -154,8 +154,8 @@ type SummaryState struct {
 	LocalObjParent  [MaxLocalObjs]u32 // parent localObj if kind==7
 	LocalObjOff     [MaxLocalObjs]u32 // field byte offset if kind==7
 	LocalObjEsc     [MaxLocalObjs]u16 // SE_* flags for this local object
-	LocalObjRetM    [MaxLocalObjs]u8
-	LocalObjParM    [MaxLocalObjs]u8
+	LocalObjRetM    [MaxLocalObjs]u16
+	LocalObjParM    [MaxLocalObjs]u16
 	LocalObjInter   [MaxLocalObjs]bool // true if derived via interior pointer (FieldAddr/IndexAddr)
 	ValIsInterior   [MaxLocalVals]bool
 	ValIsGlobAddr   [MaxLocalVals]bool
@@ -276,12 +276,12 @@ func setConservativeTopSummary(sum *FuncSummary, paramCnt u32) {
 	if limP > MaxSumParams { limP = MaxSumParams }
 	for p := usize(0); p < limP; p++ {
 		sum.ParamEff[p] |= PE_Read | PE_Write | PE_EscGlobal | PE_EscUnknown
-		sum.ParamRetMask[p] = 0xFF
-		sum.ParamStoreToParam[p] = 0xFF
+		sum.ParamRetMask[p] = 0xFFFF
+		sum.ParamStoreToParam[p] = 0xFFFF
 	}
 	for r := usize(0); r < MaxSumRets; r++ {
 		sum.RetOrigin[r] |= RO_Unknown | RO_ParamAlias | RO_FreshAlloc
-		sum.RetFromParam[r] = 0xFF
+		sum.RetFromParam[r] = 0xFFFF
 	}
 }
 
@@ -516,7 +516,10 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		ObjFirstP  u32 = 3
 	)
 	pCnt := fn.ParamCount
-	if usize(pCnt) > MaxSumParams { pCnt = u32(MaxSumParams) }
+	if usize(pCnt) > MaxSumParams {
+		pCnt = u32(MaxSumParams)
+		cur.Flags |= 1 // conservative HasUnknownEffect when param count exceeds MaxSumParams
+	}
 	objCnt := ObjFirstP + pCnt
 	st.LocalObjKind[ObjGlobal] = 4; st.LocalSiteIdx[ObjGlobal] = -1; st.LocalSiteInst[ObjGlobal] = 0xFFFFFFFF
 	st.LocalObjKind[ObjStatic] = 5; st.LocalSiteIdx[ObjStatic] = -1; st.LocalSiteInst[ObjStatic] = 0xFFFFFFFF
@@ -843,11 +846,11 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					st.LocalObjEsc[o] |= escFlag; ch = true
 				}
 				if isRet && usize(retSlot) < MaxSumRets {
-					rm := u8(1) << retSlot
+					rm := u16(1) << retSlot
 					if (st.LocalObjRetM[o] & rm) == 0 { st.LocalObjRetM[o] |= rm; ch = true }
 				}
 				if isPar && usize(dstParam) < MaxSumParams {
-					pm := u8(1) << dstParam
+					pm := u16(1) << dstParam
 					if (st.LocalObjParM[o] & pm) == 0 { st.LocalObjParM[o] |= pm; ch = true }
 				}
 			}
@@ -1014,7 +1017,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 									st.ValIsInterior[dlv] = true; changed = true
 								}
 								for ap := u32(0); ap < cins.C && usize(ap) < MaxSumParams; ap++ {
-									if (cs.RetFromParam[slot] & (u8(1) << ap)) != 0 {
+									if (cs.RetFromParam[slot] & (u16(1) << ap)) != 0 {
 										if argB, okArg := valBase(m.Args[cins.B+ap]); okArg {
 											if wbUnion(st.WorkBits[:], db, argB, stride) { changed = true }
 										}
@@ -1141,7 +1144,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 											if st.LocalObjKind[o] == 1 || st.LocalObjKind[o] == 7 {
 												dp := st.LocalObjParam[o]
 												if so >= 3 && (st.LocalObjKind[so] == 1 || st.LocalObjKind[so] == 7) {
-													pm := u8(1) << dp
+													pm := u16(1) << dp
 													if (st.LocalObjParM[so] & pm) == 0 { st.LocalObjParM[so] |= pm; changed = true }
 													if (st.LocalObjEsc[so] & (SE_EscParam | SE_NonLIFO)) != (SE_EscParam | SE_NonLIFO) {
 														st.LocalObjEsc[so] |= SE_EscParam | SE_NonLIFO; changed = true
@@ -1305,7 +1308,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 								if stm != 0 {
 									if abSrc, okSrc := valBase(av); okSrc {
 										for aq := u32(0); aq < ins.C && usize(aq) < MaxSumParams && ins.B+aq < m.ArgCount; aq++ {
-											if (stm & (u8(1) << aq)) == 0 { continue }
+											if (stm & (u16(1) << aq)) == 0 { continue }
 											if abDst, okDst := valBase(m.Args[ins.B+aq]); okDst {
 												for w := usize(0); w < stride; w++ {
 													bits := st.WorkBits[abDst+w]
@@ -1331,6 +1334,11 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 								}
 							}
 
+							// Conservative escape for any excess arguments beyond MaxSumParams (M6.3 soundness)
+							for ap := u32(MaxSumParams); ap < ins.C && ins.B+ap < m.ArgCount; ap++ {
+								if markEscFromVal(m.Args[ins.B+ap], SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
+							}
+
 							// Apply return slot 0 origin to `ins.Dst` (multi-return slots > 0 handled at OpExtractField!)
 							if okD {
 								dlv, _ := localIdx(ins.Dst)
@@ -1348,7 +1356,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 									st.ValIsInterior[dlv] = true; changed = true
 								}
 								for ap := u32(0); ap < ins.C && usize(ap) < MaxSumParams && ins.B+ap < m.ArgCount; ap++ {
-									if (cs.RetFromParam[0] & (u8(1) << ap)) != 0 {
+									if (cs.RetFromParam[0] & (u16(1) << ap)) != 0 {
 										if argB, okArg := valBase(m.Args[ins.B+ap]); okArg {
 											if wbUnion(st.WorkBits[:], db, argB, stride) { changed = true }
 										}
@@ -1364,12 +1372,19 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 							if (cur.RetOrigin[0] & RO_InteriorPtr) == 0 { cur.RetOrigin[0] |= RO_InteriorPtr; changed = true }
 						}
 					} else if ins.Aux >= 2 {
+						if usize(ins.B) > MaxSumRets && (cur.Flags&1) == 0 {
+							cur.Flags |= 1
+							changed = true
+						}
 						for r := u32(0); r < ins.B && usize(r) < MaxSumRets && ins.A+r < m.ArgCount; r++ {
 							rv := m.Args[ins.A+r]
 							if markEscFromVal(rv, SE_EscRet, u8(r), 0, true, false) { changed = true }
 							if rlv, okR := localIdx(rv); okR && st.ValIsInterior[rlv] {
 								if (cur.RetOrigin[r] & RO_InteriorPtr) == 0 { cur.RetOrigin[r] |= RO_InteriorPtr; changed = true }
 							}
+						}
+						for r := u32(MaxSumRets); r < ins.B && ins.A+r < m.ArgCount; r++ {
+							if markEscFromVal(m.Args[ins.A+r], SE_EscRet|SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
 						}
 					}
 				}
@@ -1433,14 +1448,14 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				cur.ParamRetMask[p] |= rm
 				cur.ParamStoreToParam[p] |= pm
 				for r := usize(0); r < MaxSumRets; r++ {
-					if (rm & (u8(1) << u8(r))) != 0 {
+					if (rm & (u16(1) << u8(r))) != 0 {
 						cur.RetOrigin[r] |= RO_ParamAlias
-						cur.RetFromParam[r] |= u8(1) << u8(p)
+						cur.RetFromParam[r] |= u16(1) << u8(p)
 					}
 				}
 			} else if k == 2 || k == 3 {
 				for r := usize(0); r < MaxSumRets; r++ {
-					if (rm & (u8(1) << u8(r))) != 0 {
+					if (rm & (u16(1) << u8(r))) != 0 {
 						cur.RetOrigin[r] |= RO_FreshAlloc
 					}
 				}
