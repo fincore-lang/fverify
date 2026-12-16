@@ -33,7 +33,7 @@ const (
 	// Reasons against one option
 	RejNone      u8 = 0
 	RejResult    u8 = 1 // the result of the function can reach it
-	RejGlobal    u8 = 2 // a global cell can reach it
+	RejGlobal    u8 = 2 // a variable of the program can reach it
 	RejOutside   u8 = 3 // unknown code can reach it
 	RejArgument  u8 = 4 // an object of the caller can reach it
 	RejSlots     u8 = 5 // too many slots in a frame
@@ -47,8 +47,10 @@ const (
 	RejOwner     u8 = 13 // a second owner
 	RejCycle     u8 = 14 // counting never frees a cycle
 	RejCount     u8 = 15 // the counter is too narrow
-	RejSize      u8 = 16 // larger than a reference can address
+	RejSize      u8 = 16 // the size has no bound
 	RejStays     u8 = 17 // nothing stays after the call; the own frame is enough
+	RejUnsafe    u8 = 18 // package unsafe works with addresses that nobody counts
+	RejCopy      u8 = 19 // a copy of elements with addresses has no release points
 	// Reasons against a plan
 	RejStack     u8 = 20
 	RejArena     u8 = 21
@@ -57,7 +59,9 @@ const (
 	RejNested    u8 = 24 // an inner arena would end before an object of the outer one
 	RejHolder    u8 = 25 // a field that does not end by dropping holds a pool object
 	RejDepth     u8 = 26 // the stack has no bound
-	rejCount     usize = 27
+	RejWide      u8 = 27 // too many addresses in one element
+	rejCount     usize = 28
+	maxCounted   u32 = 256 // addresses in one element of a pool object
 
 	PlanOk      u8 = 1
 	PlanRefused u8 = 2
@@ -75,15 +79,17 @@ type Target struct {
 	PoolSlots u32  // slots of a pool without a bound, with MayStop
 	CountMax  u32  // largest number of owners
 	FrameMax  u32  // largest number of slots for one node in a frame
+	FrameBytes u64 // largest storage for one node in a frame
+	Heap      bool // objects without another place can go to a heap that never frees
 	ArgWords  u32  // argument registers
-	Cost      [6]u32 // operations of one allocation and its release, by place
+	Cost      [7]u32 // operations of one allocation and its release, by place
 	ArenaUnit u32  // alignment of arena objects
 	ArenaPage u32  // the arena is a multiple of this, 0 = exact
 	ArenaHead u32  // bytes in front of the arena
 }
 
 func DefaultTarget() Target {
-	return Target{Stack: Endless, Arena: Endless, Static: Endless, Total: Endless, Goal: GoalCost, PoolSlots: 16, CountMax: 65535, FrameMax: 16, ArgWords: 8, Cost: [6]u32{0, 1, 2, 3, 8, 12}, ArenaUnit: 16}
+	return Target{Stack: Endless, Arena: Endless, Static: Endless, Total: Endless, Goal: GoalCost, PoolSlots: 16, CountMax: 65535, FrameMax: 16, FrameBytes: 1048576, ArgWords: 8, Cost: [7]u32{0, 1, 2, 3, 8, 12, 100}, ArenaUnit: 16}
 }
 
 type Option struct {
@@ -152,6 +158,8 @@ type Planner struct {
 	edgeN    usize
 	own      highmir.Owner
 	double   [MaxObjects]u32 // node of a Retain event
+	held     [MaxObjects]bool // work of owners
+	uncounted u8 // a reason against every pool, RejNone = none
 	pick     [MaxPlanSites]u32
 	cheapest [MaxPlanSites + 1]u64
 	frame    [highmir.MaxFuncs]u64
@@ -162,7 +170,7 @@ type Planner struct {
 func RejectText(why u8) string {
 	if why == RejNone { return "allowed" }
 	if why == RejResult { return "the result of the function can reach the object" }
-	if why == RejGlobal { return "a global cell can reach the object" }
+	if why == RejGlobal { return "a variable of the program can reach the object" }
 	if why == RejOutside { return "unknown code can reach the object" }
 	if why == RejArgument { return "an object of the caller can reach the object" }
 	if why == RejSlots { return "too many slots for a frame" }
@@ -176,7 +184,10 @@ func RejectText(why u8) string {
 	if why == RejOwner { return "the object can have a second owner" }
 	if why == RejCycle { return "the object can be in a cycle, so its count never becomes 0" }
 	if why == RejCount { return "the counter is too narrow for the possible owners" }
-	if why == RejSize { return "the object is larger than 65535 bytes" }
+	if why == RejSize { return "the size of the object has no bound" }
+	if why == RejUnsafe { return "package unsafe works with addresses that nobody counts" }
+	if why == RejWide { return "an element of the object has too many addresses to count" }
+	if why == RejCopy { return "a copy of elements with addresses has no release points" }
 	if why == RejStays { return "the object does not stay after the call" }
 	if why == RejStack { return "the stack limit is exceeded" }
 	if why == RejArena { return "the arena limit is exceeded" }
@@ -194,6 +205,7 @@ func PlaceName(p u8) string {
 	if p == highmir.PlaceArena { return "arena" }
 	if p == highmir.PlaceUnique { return "pool, one owner" }
 	if p == highmir.PlaceRC { return "pool, counted" }
+	if p == highmir.PlaceHeap { return "heap, never freed" }
 	return "none"
 }
 
@@ -279,28 +291,33 @@ func (p *Planner) callerOption(g const *highmir.Graph, x const *Analysis, s cons
 }
 
 // owners bounds the references to one object: live values in all active calls, fields of live
-// objects, and global cells.
+// objects, and variables.
 func (p *Planner) owners(g const *highmir.Graph, x const *Analysis, o u32) u64 {
 	var n u64 = 0
 	for v := u32(1); v < g.ValueCount; v++ {
 		f := g.Values[v].Func
-		if g.TypeOf(v) != highmir.TRef || !x.Funcs[f].InScope || !x.Rel.PointsTo(v, o) { continue }
+		if !g.HasPointer(g.TypeOf(v)) || !x.Funcs[f].InScope || !x.Rel.PointsTo(v, o) { continue }
 		if x.Funcs[f].Depth == 0 { return Endless }
-		n = plus(n, u64(x.Funcs[f].Depth))
+		n = plus(n, times(u64(x.Funcs[f].Depth), u64(g.Pointers(g.TypeOf(v)))))
 	}
 	// A move and a loop can hold one more for a moment.
 	n = plus(n, 1)
+	x.Rel.HeldBy(o, &p.held)
 	for h := u32(0); h < x.Rel.ObjCount; h++ {
 		kind := x.Rel.ObjKind[h]
-		if kind == ObjFunc { continue }
-		holdsIt := false
-		for k := u32(0); k <= highmir.MaxFields && !holdsIt; k++ { holdsIt = x.Rel.May(RHeap, h, k, o) }
-		if !holdsIt { continue }
+		if kind == ObjFunc || !p.held[h] { continue }
 		if kind == ObjUnknown { return Endless }
-		if kind == ObjCell { n = plus(n, 1); continue }
+		if kind == ObjCell {
+			if x.Rel.ObjOf[h] >= g.StaticCount { return Endless }
+			n = plus(n, u64(g.Pointers(g.Statics[x.Rel.ObjOf[h]].Type)))
+			continue
+		}
 		i := p.siteOf[h]
 		if i == 0 { return Endless }
-		n = plus(n, times(p.Sites[i-1].Live, u64(g.Nodes[p.Sites[i-1].Node].Imm)))
+		elem := g.ElemOfSite(p.Sites[i-1].Node)
+		count := p.Sites[i-1].Bytes
+		if each := g.SizeIn(elem, x.Lay); each > 1 { count = count / each }
+		n = plus(n, times(p.Sites[i-1].Live, times(u64(g.Pointers(elem)), count)))
 	}
 	return n
 }
@@ -310,22 +327,26 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 	p.SiteN = 0
 	p.Missing = 0
 	p.Outside = 0
-	p.cells = 0
+	p.cells = g.StaticBytes(x.Lay)
+	p.uncounted = RejNone
 	for o := usize(0); o < MaxObjects; o++ { p.siteOf[o] = 0; p.double[o] = 0 }
 	for f := u32(0); f < g.FuncCount; f++ { p.arrays[f] = 0 }
 	p.countRuns(g, x, p.Root)
 	for id := u32(1); id < g.NodeCount; id++ {
 		n := g.Nodes[id]
-		if (n.Op == highmir.NGlobalLoad || n.Op == highmir.NGlobalStore) && u64(n.Imm)*8+8 > p.cells { p.cells = u64(n.Imm)*8 + 8 }
-		if n.Op == highmir.NAlloc { f := g.Values[n.Dst].Func; p.arrays[f] += u64((g.Types[g.TypeOf(n.Dst)].Len+7) & ^u32(7)) }
-		if n.Op != highmir.NNewBuf && n.Op != highmir.NNewObj { continue }
+		if n.Op == highmir.NAlloc { f := g.Values[n.Dst].Func; t := g.Types[g.TypeOf(n.Dst)]; p.arrays[f] += u64((t.Len*highmir.SizeOf(t.Elem, x.Lay.Word)+7) & ^u32(7)) }
+		if x.Funcs[g.Regions[n.In].Func].InScope {
+			if n.Op == highmir.NCopy && p.uncounted == RejNone && g.HasPointer(g.Types[g.TypeOf(n.A)].Elem) { p.uncounted = RejCopy }
+			if highmir.IsUnsafe(n.Op) { p.uncounted = RejUnsafe }
+		}
+		if !highmir.Allocates(n.Op) { continue }
 		f := g.Values[n.Dst].Func
 		if !x.Funcs[f].InScope { p.Outside++; continue }
 		o := x.Rel.ObjectOf(id)
 		info := x.Site(id)
 		if o == 0 || !info.Known || p.SiteN >= MaxPlanSites { p.Missing++; continue }
 		s := PlanSite{Node: id, Func: f, Obj: o, Bytes: info.Bytes, Runs: times(p.runs[f], info.Exec)}
-		if info.Bytes <= u64(highmir.MaxPayload) { s.Stride = (u32(info.Bytes) + 7) & ^u32(7) + highmir.ObjHeader }
+		if info.Bytes <= maxStride { s.Stride = (u32(most(info.Bytes, 1)) + 7) & ^u32(7) }
 		p.Sites[p.SiteN] = s
 		p.SiteN++
 		p.siteOf[o] = u32(p.SiteN)
@@ -336,7 +357,7 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 // options fills the options of all sites, in the order of preference.
 func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) bool {
 	for i := usize(0); i < p.SiteN; i++ { p.Sites[i].Live = x.Instances(g, p.Root, p.Sites[i].Obj) }
-	for v := u32(0); v < g.ValueCount; v++ { p.own.Managed[v] = g.TypeOf(v) == highmir.TRef }
+	for v := u32(0); v < g.ValueCount; v++ { p.own.Managed[v] = g.HasPointer(g.TypeOf(v)) }
 	for f := u32(0); f < g.FuncCount; f++ {
 		if !x.Funcs[f].InScope { continue }
 		if !p.own.Function(g, f) { return false }
@@ -354,17 +375,20 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 		s.Owners = p.owners(g, x, s.Obj)
 		info := x.Site(s.Node)
 		calls := least(s.Runs, 1048576)
-		if s.Bytes > u64(highmir.MaxPayload) {
+		if s.Bytes > maxStride {
 			p.option(s, Option{Place: highmir.PlaceFrame, Why: RejSize, At: s.Node})
+			if t.Heap { p.option(s, Option{Place: highmir.PlaceHeap, Slots: s.Runs, Cost: times(calls, u64(t.Cost[highmir.PlaceHeap]))}) }
 			continue
 		}
 		// Own frame
 		a := Option{Place: highmir.PlaceFrame, Slots: 1, Why: p.whyStays(x, s.Func, s.Obj)}
 		if !info.Reuse { a.Slots = info.Exec }
-		if a.Why == RejNone && a.Slots == Endless { a.Why = RejGrowth } else if a.Why == RejNone && a.Slots > u64(t.FrameMax) { a.Why = RejSlots }
+		if a.Why == RejNone && a.Slots == Endless { a.Why = RejGrowth } else if a.Why == RejNone && (a.Slots > u64(t.FrameMax) || times(a.Slots, u64(s.Stride)) > t.FrameBytes) { a.Why = RejSlots }
 		if a.Slots == 0 { a.Slots = 1 } // it never runs
 		p.option(s, a)
-		p.option(s, p.callerOption(g, x, s, info.Exec))
+		a = p.callerOption(g, x, s, info.Exec)
+		if a.Why == RejNone && u64(s.Stride) > t.FrameBytes { a.Why = RejSlots }
+		p.option(s, a)
 		// Arenas: the own function first
 		for q := u32(0); q <= g.FuncCount; q++ {
 			f := s.Func
@@ -375,7 +399,7 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 			if a.Why == RejNone && x.Funcs[f].Recursive { a.Why = RejRecursive }
 			if a.Why == RejNone && a.Slots == Endless { a.Why = RejGrowth }
 			// Keep room for both pools; other functions only if nothing excludes them.
-			if usize(s.OptionN)+3 > MaxOptions || (a.Why != RejNone && f != s.Func && f != p.Root) { continue }
+			if usize(s.OptionN)+4 > MaxOptions || (a.Why != RejNone && f != s.Func && f != p.Root) { continue }
 			p.option(s, a)
 		}
 		// Pools
@@ -389,9 +413,12 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 			if a.Slots == Endless {
 				if t.MayStop { a.Slots = u64(t.PoolSlots); a.Stops = true } else if a.Why == RejNone { a.Why = RejGrowth }
 			}
+			if g.Pointers(g.ElemOfSite(s.Node)) > maxCounted { a.Why = RejWide }
+			if p.uncounted != RejNone { a.Why = p.uncounted }
 			if a.Slots == 0 { a.Slots = 1 }
 			p.option(s, a)
 		}
+		if t.Heap { p.option(s, Option{Place: highmir.PlaceHeap, Slots: s.Runs}) }
 		for k := u32(0); k < s.OptionN; k++ { s.Options[k].Cost = times(calls, u64(t.Cost[s.Options[k].Place])) }
 	}
 	// Fields that hold objects
@@ -408,6 +435,8 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 	}
 	return true
 }
+
+const maxStride u64 = 0x3FFFFFF8
 
 const unset u32 = 0xFFFFFFFF
 
@@ -454,7 +483,7 @@ func (p *Planner) Evaluate(g const *highmir.Graph, x const *Analysis, t const *T
 		e.Cost = plus(e.Cost, o.Cost)
 		bytes := times(o.Slots, u64(s.Stride))
 		if o.Place == highmir.PlaceFrame { p.frame[s.Func] = plus(p.frame[s.Func], bytes) } else if o.Place == highmir.PlaceCaller {
-			var words u32 = g.Funcs[s.Func].ParamCount
+			var words u32 = g.ParamWords(s.Func)
 			for k := usize(0); k < p.SiteN; k++ { if pick[k] != unset && p.Sites[k].Func == s.Func && p.Sites[k].Options[pick[k]].Place == highmir.PlaceCaller { words++ } }
 			if words > t.ArgWords { e.Why = RejArgs; return e }
 			for h := u32(0); h < g.FuncCount; h++ {
@@ -473,7 +502,7 @@ func (p *Planner) Evaluate(g const *highmir.Graph, x const *Analysis, t const *T
 				in := p.Sites[k].Options[pick[k]].Scope
 				if in != o.Scope && x.Rel.MayCall(o.Scope, in) && x.inTree(in, s.Func) { e.Why = RejNested; return e }
 			}
-		} else { pools = true; e.Static = plus(e.Static, plus(bytes, u64(highmir.PoolHeader))) }
+		} else if o.Place != highmir.PlaceHeap { pools = true; e.Static = plus(e.Static, plus(bytes, plus(times(o.Slots, u64(highmir.SlotHeader)), u64(highmir.PoolHeader)))) }
 	}
 	for i := usize(0); i < p.edgeN; i++ {
 		a := p.edges[i].from
@@ -588,7 +617,6 @@ func (p const *Planner) Write(g const *highmir.Graph, x const *Analysis, t const
 	out.Reset()
 	if p.Status != PlanOk { out.Active = false; return false }
 	out.CountMax = t.CountMax
-	if out.CountMax > 65535 { out.CountMax = 65535 }
 	for f := u32(0); f < g.FuncCount; f++ { out.Skip[f] = !x.Funcs[f].InScope }
 	for i := usize(0); i < p.SiteN; i++ {
 		s := &p.Sites[i]
@@ -596,12 +624,11 @@ func (p const *Planner) Write(g const *highmir.Graph, x const *Analysis, t const
 		q := highmir.Placed{Node: s.Node, Func: s.Func, Place: o.Place, Slots: u32(o.Slots), Stride: s.Stride, Scope: o.Scope}
 		if o.Place == highmir.PlaceArena { out.Opens[o.Scope] = true }
 		if pooled(o.Place) {
-			bytes := times(o.Slots, u64(s.Stride)) + u64(highmir.PoolHeader)
-			// The header of an object has 16 bits for the offset of its pool.
-			if u64(out.PoolBytes)/8 > 65535 || u64(out.PoolBytes)+bytes > 0x7FFFFFFF { return false }
+			bytes := highmir.PoolSize(q.Slots, s.Stride)
+			if o.Slots > 0x7FFFFFFF || u64(out.PoolBytes)+bytes > 0x7FFFFFFF { return false }
 			q.Pool = out.PoolBytes
 			out.PoolBytes += u32(bytes)
-			for v := u32(1); v < g.ValueCount; v++ { if g.TypeOf(v) == highmir.TRef && x.Rel.PointsTo(v, s.Obj) { out.Managed[v] = true } }
+			for v := u32(1); v < g.ValueCount; v++ { if g.HasPointer(g.TypeOf(v)) && x.Rel.PointsTo(v, s.Obj) { out.Managed[v] = true } }
 		}
 		if !out.Put(q) { return false }
 	}

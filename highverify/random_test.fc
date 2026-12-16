@@ -6,6 +6,7 @@ package highverify_test with Globals
 import (
 	"std/testing"
 	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fverify/highverify"
 )
 
@@ -26,24 +27,59 @@ func some() u32 { return refs[refN-1-roll(1+roll(refN))] } // newer ones more of
 
 func have(v u32) { if refN < 256 { refs[refN] = v; refN++ } }
 
+// Every address is a ptr(@cell), @cell = struct(ptr(@cell), ptr(@cell)). It leads to an object,
+// to an element of a slice or to a variable.
+var cellTy u32 = 0
+var refTy u32 = 0
+var one u32 = 0
+var sizes u32 = 0 // a number from 1 to 4 that depends on the argument
+
+func field(r u32) u32 { if roll(2) == 0 { return zero }; return one }
+
+// buffer makes a slice of cells and gives the address of one.
+func buffer(r u32, n u32) u32 {
+	k := g.Arith(r, highmir.NAdd, highmir.ModeWrap, sizes, g.ConstInt(r, highmir.TUsize, u64(n)))
+	s := g.NewSlice(r, cellTy, k, k)
+	if roll(3) == 0 { s = g.Slice(r, s, zero, k, k) }
+	at := [1]u32{zero}
+	return g.Addr(r, s, at[:])
+}
+
+func alias(r u32, p u32) u32 { var none [1]u32; return g.Addr(r, p, none[:0]) }
+
 func statements(r u32, f u32, arg u32, n u32, loops u32, depth u32) decreases(depth) {
 	if depth == 0 { return }
 	for k := u32(0); k < n; k++ {
-		op := roll(13)
-		if quiet && op < 8 {
-			if op < 3 { have(g.NewBuf(r, arg, 1+roll(9))) } else { have(g.Slice(r, some(), zero)) }
-		} else if op < 2 { have(g.NewBuf(r, arg, 1+roll(9))) } else if op == 2 || op == 3 { have(g.NewObj(r, 1+roll(2))) } else if op == 4 {
-			b := g.NewBuf(r, arg, 3)
+		op := roll(16)
+		at := [1]u32{field(r)}
+		if quiet && op < 11 {
+			if op < 4 { have(buffer(r, roll(9))) } else { have(alias(r, some())) }
+		} else if op < 2 { have(buffer(r, roll(9))) } else if op == 2 || op == 3 { have(g.New(r, cellTy)) } else if op == 4 {
+			b := buffer(r, 3)
 			have(b)
-			if roll(2) == 0 { have(g.Slice(r, b, zero)) }
-		} else if op == 5 { have(g.Load(r, some(), 0)) } else if op == 6 { g.Store(r, some(), 0, some()) } else if op == 7 {
-			if roll(3) == 0 { g.GlobalStore(r, roll(2), some()) } else { have(g.GlobalLoad(r, roll(2))) }
-		} else if op == 8 || op == 9 {
+			if roll(2) == 0 { have(alias(r, b)) }
+		} else if op == 5 { have(g.Load(r, g.Addr(r, some(), at[:]))) } else if op == 6 { g.Store(r, g.Addr(r, some(), at[:]), some()) } else if op == 7 {
+			how := roll(5)
+			if how == 0 { g.VarSet(r, 0, at[:0], some()) } else if how == 1 { g.VarSet(r, 1, at[:], some()) } else if how == 2 { have(g.VarGet(r, 1, at[:])) } else if how == 3 { have(g.VarAddr(r, 1, at[:0])) } else { have(g.VarGet(r, 0, at[:0])) }
+		} else if op == 8 {
+			// Whole structures.
+			v := g.Load(r, some())
+			if roll(2) == 0 { v = g.With(r, v, roll(2), some()) }
+			if roll(3) == 0 { g.Store(r, some(), v) } else { have(g.Field(r, v, roll(2))) }
+		} else if op == 9 {
+			parts := [2]u32{some(), some()}
+			v := g.Make(r, cellTy, parts[:])
+			if roll(2) == 0 { g.Store(r, some(), v) } else { p := g.New(r, cellTy); g.Store(r, p, v); have(p) }
+		} else if op == 10 {
+			parts := [2]u32{some(), some()}
+			v := g.Make(r, g.Vec(2, refTy), parts[:])
+			have(g.Elem(r, v, field(r)))
+		} else if op == 11 || op == 12 {
 			if f == 0 { continue }
 			args := [2]u32{arg, some()}
 			have(g.Call(r, roll(f), args[:]))
-		} else if op == 10 {
-			node := g.If(r, g.Compare(r, highmir.NUlt, arg, g.ConstU8(r, 1+roll(4))), highmir.TRef)
+		} else if op == 13 {
+			node := g.If(r, g.Compare(r, highmir.NUlt, arg, g.ConstU8(r, 1+roll(4))), refTy)
 			top := refN
 			statements(g.Then(node), f, arg, 1+roll(3), loops, depth-1)
 			if roll(5) == 0 { g.Ret(g.Then(node), some()) } else { g.Yield(g.Then(node), some()) }
@@ -53,19 +89,21 @@ func statements(r u32, f u32, arg u32, n u32, loops u32, depth u32) decreases(de
 			refN = top
 			have(g.Result(node))
 		} else if loops > 0 {
-			inits := [3]u32{zero, some(), some()}
-			tys := [3]u32{highmir.TU8, highmir.TRef, highmir.TRef}
-			node := g.Loop(r, inits[:], tys[:], highmir.TRef)
+			parts := [2]u32{some(), some()}
+			inits := [3]u32{g.ConstU8(r, 0), some(), g.Make(r, cellTy, parts[:])}
+			tys := [3]u32{highmir.TU8, refTy, cellTy}
+			node := g.Loop(r, inits[:], tys[:], refTy)
 			body := g.Then(node)
 			top := refN
 			have(g.Carried(node, 1))
-			have(g.Carried(node, 2))
+			have(g.Field(body, g.Carried(node, 2), roll(2)))
 			if roll(2) == 0 { statements(body, f, arg, 1, 0, depth-1) }
 			test := g.If(body, g.Compare(body, highmir.NUlt, g.Carried(node, 0), g.ConstU8(body, 1+roll(4))), highmir.TNone)
 			g.Yield(g.Then(test), 0)
 			g.Break(g.Else(test), some())
 			statements(body, f, arg, 1+roll(4), loops-1, depth-1)
-			next := [3]u32{g.Arith(body, highmir.NAdd, highmir.ModeWrap, g.Carried(node, 0), g.ConstU8(body, 1)), some(), some()}
+			more := [2]u32{some(), some()}
+			next := [3]u32{g.Arith(body, highmir.NAdd, highmir.ModeWrap, g.Carried(node, 0), g.ConstU8(body, 1)), some(), g.Make(body, cellTy, more[:])}
 			g.Next(body, next[:])
 			refN = top
 			have(g.Result(node))
@@ -75,16 +113,25 @@ func statements(r u32, f u32, arg u32, n u32, loops u32, depth u32) decreases(de
 
 func program() {
 	g.Reset()
+	cellTy = g.Named(const []byte("cell"))
+	refTy = g.Ptr(cellTy)
+	two := [2]u32{refTy, refTy}
+	g.SetNamed(cellTy, g.Struct(two[:]))
+	cellTy = g.Struct(two[:])
+	_ = g.NewStatic(const []byte("p"), refTy)
+	_ = g.NewStatic(const []byte("c"), cellTy)
 	names := [3]string{"a", "b", "c"}
 	for f := u32(0); f < 3; f++ {
 		_ = g.NewFunc(const []byte(names[f]))
 		arg := g.AddParam(f, highmir.TU8)
-		ref := g.AddParam(f, highmir.TRef)
-		g.SetResult(f, highmir.TRef)
+		ref := g.AddParam(f, refTy)
+		g.SetResult(f, refTy)
 		refN = 0
 		if !quiet { have(ref) }
-		zero = g.ConstU8(g.Body(f), 0)
-		if quiet { have(g.NewBuf(g.Body(f), arg, 2)) } else { have(g.NewObj(g.Body(f), 1)) }
+		zero = g.ConstInt(g.Body(f), highmir.TUsize, 0)
+		one = g.ConstInt(g.Body(f), highmir.TUsize, 1)
+		sizes = g.Arith(g.Body(f), highmir.NAdd, highmir.ModeWrap, g.Convert(g.Body(f), highmir.ModeWrap, g.Bitwise(g.Body(f), highmir.NBand, arg, g.ConstU8(g.Body(f), 3)), highmir.TUsize), one)
+		if quiet { have(buffer(g.Body(f), 2)) } else { have(g.New(g.Body(f), cellTy)) }
 		statements(g.Body(f), f, arg, 2+roll(6), 2, 5)
 		g.Ret(g.Body(f), some())
 	}
@@ -111,16 +158,20 @@ func TestRandomProgramsStayWithinTheirBounds(t *testing.T) {
 			if r.Status != highmir.RunOk && r.Status != highmir.RunTrap { continue }
 			runs++
 			if r.Status == highmir.RunOk { ok++ }
-			u := it.Usage(r.Status == highmir.RunOk)
+			kept := highmir.TNone
+			if r.Status == highmir.RunOk { kept = refTy }
+			u := it.Usage(&g, kept)
 			if u.Peak > worst { worst = u.Peak }
-			if u.Peak > m.Peak[B] || u64(u.PeakCount) > m.Peak[S] || u.Requested > m.Requested[B] || u64(u.Objects) > m.Requested[S] || (r.Status == highmir.RunOk && u.Retained > m.Retained[B]) {
+			if u.Peak > m.Peak[0] || u64(u.PeakCount) > m.Peak[1] || u.Requested > m.Requested[0] || u64(u.Objects) > m.Requested[1] || (r.Status == highmir.RunOk && u.Retained > m.Retained[0]) {
 				n, _ := highmir.Print(&g, &pr, text[:])
+				nums := [10]u64{a, u.Peak, m.Peak[0], u64(u.PeakCount), m.Peak[1], u.Requested, m.Requested[0], u64(u.Objects), m.Requested[1], u.Retained}
+				for i := usize(0); i < 10; i++ { ir.BufAppendStr(text[:], &n, " "); ir.BufAppendU64(text[:], &n, nums[i]) }
+				for i := usize(0); i < n; i += 200 { e := i + 200; if e > n { e = n }; t.Log(string(text[i:e])) }
 				t.Error("an execution needs more than the bound")
-				t.Error(string(text[:n]))
 				return
 			}
 		}
-		if worst == m.Peak[B] { tight++ }
+		if worst == m.Peak[0] { tight++ }
 	}
 	if runs < 3000 || ok < 2000 || tight < 100 { t.Error("the programs are too simple, or the bounds are too weak") }
 }

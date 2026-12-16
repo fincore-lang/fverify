@@ -168,6 +168,19 @@ func (x *Analysis) upperOf(facts u32, t u32, signed bool) u64 {
 	return hi
 }
 
+// upperIn is the bound, if it is not above `limit`, else Endless.
+func (x *Analysis) upperIn(facts u32, t u32, limit u64) u64 {
+	if limit > x.top(t) { return x.upper(facts, t) }
+	if !x.atMost(facts, t, limit, false) { return Endless }
+	var lo u64 = 0
+	hi := limit
+	for step := u32(0); step < 64 && lo < hi; step++ {
+		mid := lo + (hi-lo)/2
+		if x.atMost(facts, t, mid, false) { hi = mid } else { lo = mid + 1 }
+	}
+	return hi
+}
+
 func (x *Analysis) lower(facts u32, t u32) u64 { return x.lowerOf(facts, t, false) }
 
 func (x *Analysis) lowerOf(facts u32, t u32, signed bool) u64 {

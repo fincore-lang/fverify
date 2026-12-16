@@ -64,9 +64,9 @@ func TestWideRecursionAndMemory(t *testing.T) {
 	_ = analyse(t, "func @down(%0: {u32 | ule(self, 1000)}) -> u32 {\n  %1: u32 = const 0\n  %2: bool = eq %0, %1\n  %3: u32 = if %2 {\n    yield %1\n  } else {\n    %4: u32 = const 1\n    %5: u32 = sub.trap %0, %4\n    %6: u32 = call @down(%5)\n    yield %6\n  }\n  ret %3\n}\n", "down", Budget)
 	if an.Funcs[0].Status != highverify.Proven || an.Funcs[0].Depth != 1001 { t.Error("depth") }
 	// A buffer of up to 100000 elements of 8 bytes.
-	_ = analyse(t, "func @f(%0: {usize | ule(self, 100000)}) -> u8 {\n  %1: ref = new_buf %0 x 8\n  %2: usize = const 0\n  %3: u8 = const 1\n  write %1[%2], %3\n  ret %3\n}\n", "f", Budget)
+	_ = analyse(t, "func @f(%0: {usize | ule(self, 100000)}) -> u8 {\n  %1: slice(u64) = new_slice %0, %0\n  %2: u8 = const 1\n  ret %2\n}\n", "f", Budget)
 	if m := an.Funcs[0].Mem; m.Status != highverify.Proven || m.Peak[0] != 800000 { t.Error("size of the buffer") }
-	_ = analyse(t, "func @f(%0: usize) -> u8 {\n  %1: ref = new_buf %0 x 8\n  %2: u8 = const 1\n  ret %2\n}\n", "f", Budget)
+	_ = analyse(t, "func @f(%0: usize) -> u8 {\n  %1: slice(u64) = new_slice %0, %0\n  %2: u8 = const 1\n  ret %2\n}\n", "f", Budget)
 	if an.Funcs[0].Mem.Status != highverify.Disproved { t.Error("the size overflows") }
 }
 

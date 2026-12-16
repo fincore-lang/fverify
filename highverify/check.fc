@@ -161,6 +161,7 @@ func (w *Work) confirm(g const *highmir.Graph, f u32, k u32, r *Result) bool {
 	if ob.Kind == ObOverflow { trap = highmir.TrapOverflow }
 	if ob.Kind == ObBounds { trap = highmir.TrapBounds }
 	if ob.Kind == ObRem { trap = highmir.TrapRem }
+	if ob.Kind == ObMemory { trap = highmir.TrapNil }
 	if ob.Kind == ObSize { trap = highmir.TrapSize }
 	if ob.Kind == ObInit { trap = highmir.TrapInit }
 	if ob.Kind == ObNext { trap = highmir.TrapNext }

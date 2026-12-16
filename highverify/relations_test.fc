@@ -47,50 +47,44 @@ func explained(t *testing.T, rel u32, a u32, b u32, c u32, want string) {
 	t.Error(string(text[:n]))
 }
 
-// %0 holds %1. The copy %3 = load %0 is %1 again; the store through the second reference to
-// the holder adds %2, so a later load reaches both.
 func TestPointsToThroughStore(t *testing.T) {
-	before := "func @f() -> ref {\n  %0: ref = new_obj 1\n  %1: ref = new_obj 1\n  %2: ref = new_obj 1\n  store %1, 0, %0\n  %3: ref = load %1, 0\n  ret %3\n}\n"
-	_ = relate(t, before, "f")
+	_ = relate(t, ptBefore, "f")
 	v := dst(highmir.NLoad)
 	if !rl.PointsTo(v, obj(0)) || rl.PointsTo(v, obj(1)) || rl.PointsTo(v, obj(2)) { t.Error("one object") }
-	after := "func @f() -> ref {\n  %0: ref = new_obj 1\n  %1: ref = new_obj 1\n  %2: ref = new_obj 1\n  store %1, 0, %0\n  %3: ref = new_obj 1\n  store %3, 0, %1\n  %4: ref = load %3, 0\n  store %4, 0, %2\n  %5: ref = load %1, 0\n  ret %5\n}\n"
-	_ = relate(t, after, "f")
+	_ = relate(t, ptAfter, "f")
 	v = dst(highmir.NLoad)
 	if !rl.PointsTo(v, obj(0)) || !rl.PointsTo(v, obj(2)) || rl.PointsTo(v, obj(1)) || rl.PointsTo(v, 0) { t.Error("the store through the copy reaches the second object") }
 	explained(t, highverify.RPointsTo, v, obj(2), 0, "Store(")
 	if rl.Explain(highverify.RPointsTo, v, obj(1), 0, text[:]) != 0 { t.Error("a false fact has no explanation") }
-	// Another field does not mix.
-	_ = relate(t, "func @f() -> ref {\n  %0: ref = new_obj 2\n  %1: ref = new_obj 1\n  store %0, 1, %1\n  %2: ref = load %0, 0\n  ret %2\n}\n", "f")
+	_ = relate(t, ptFields, "f")
 	if rl.PointsTo(dst(highmir.NLoad), obj(1)) { t.Error("fields are separate") }
+	_ = relate(t, ptWhole, "f")
+	if !rl.PointsTo(dst(highmir.NLoad), obj(1)) { t.Error("a whole structure has all fields") }
+	_ = relate(t, ptCopy, "f")
+	v = dst(highmir.NLoad)
+	if !rl.PointsTo(v, obj(2)) || rl.PointsTo(v, obj(3)) { t.Error("copy moves addresses from one slice to the other") }
+	_ = relate(t, ptNumber, "f")
+	v = dst(highmir.NCast)
+	if !rl.PointsTo(v, obj(0)) || !rl.PointsTo(v, 0) || rl.PointsTo(v, obj(1)) { t.Error("a number can be an address again") }
 }
 
 func TestEscapeByReceiver(t *testing.T) {
-	head := "func @f(%0: u8) -> ref {\n  %1: ref = new_buf %0 x 8\n  %2: ref = new_buf %0 x 8\n  %3: ref = slice %1, %0\n"
-	var b [1024]byte
-	n := join(b[:], head, "  %4: ref = nil\n  ret %4\n}\n")
-	f := relate(t, string(b[:n]), "f")
+	f := relate(t, escLocal, "f")
 	if rl.EscapesToResult(f, obj(0)) || rl.EscapesToGlobal(obj(0)) || rl.EscapesToUnknown(obj(0)) { t.Error("local") }
-	n = join(b[:], head, "  ret %3\n}\n")
-	f = relate(t, string(b[:n]), "f")
+	f = relate(t, escResult, "f")
 	if !rl.EscapesToResult(f, obj(0)) || rl.EscapesToGlobal(obj(0)) || rl.EscapesToResult(f, obj(1)) { t.Error("a returned slice needs the lifetime of the caller") }
 	explained(t, highverify.RReturned, f, obj(0), 0, "Ret(")
-	n = join(b[:], head, "  global_store 5, %3\n  %4: ref = nil\n  ret %4\n}\n")
-	f = relate(t, string(b[:n]), "f")
-	if rl.EscapesToResult(f, obj(0)) || !rl.EscapesToGlobal(obj(0)) || rl.EscapesToGlobal(obj(1)) { t.Error("a global store needs the lifetime of the program") }
+	f = relate(t, escGlobal, "f")
+	if rl.EscapesToResult(f, obj(0)) || !rl.EscapesToGlobal(obj(0)) || rl.EscapesToGlobal(obj(1)) { t.Error("a variable needs the lifetime of the program") }
 	// Through another object, and into memory of an unknown caller.
-	_ = relate(t, "func @f(%0: ref) -> u8 {\n  %1: ref = new_obj 1\n  %2: ref = new_obj 1\n  store %1, 0, %2\n  store %0, 3, %1\n  %3: u8 = const 0\n  ret %3\n}\n", "f")
+	_ = relate(t, escCaller, "f")
 	if !rl.EscapesToUnknown(obj(0)) || !rl.EscapesToUnknown(obj(1)) || rl.EscapesToGlobal(obj(1)) { t.Error("memory of the caller") }
 }
 
 func TestCycleBetweenObjects(t *testing.T) {
-	open := "func @f() -> u8 {\n  %0: ref = new_obj 2\n  %1: ref = new_obj 2\n  %2: ref = new_obj 2\n  store %0, 0, %1\n  store %1, 1, %2\n"
-	var b [1024]byte
-	n := join(b[:], open, "  %3: u8 = const 0\n  ret %3\n}\n")
-	_ = relate(t, string(b[:n]), "f")
+	_ = relate(t, chain3, "f")
 	if rl.InCycle(obj(0)) || rl.InCycle(obj(1)) || rl.InCycle(obj(2)) { t.Error("a chain") }
-	n = join(b[:], open, "  store %2, 0, %0\n  %3: u8 = const 0\n  ret %3\n}\n")
-	_ = relate(t, string(b[:n]), "f")
+	_ = relate(t, cycle3, "f")
 	if !rl.InCycle(obj(0)) || !rl.InCycle(obj(1)) || !rl.InCycle(obj(2)) { t.Error("the back edge closes the cycle") }
 	explained(t, highverify.RReach, obj(0), obj(0), 0, "heap(")
 }
@@ -113,7 +107,7 @@ func TestRecursionThroughIndirectCall(t *testing.T) {
 
 func TestUnknownCodeAndFullTables(t *testing.T) {
 	// The unknown function may link the two objects that it gets.
-	_ = relate(t, "func @f(%0: fn(ref, ref) -> ref) -> ref {\n  %1: ref = new_obj 1\n  %2: ref = new_obj 1\n  %3: ref = new_obj 1\n  %4: ref = call_indirect %0(%1, %2)\n  %5: ref = load %1, 0\n  ret %5\n}\n", "f")
+	_ = relate(t, unknownCode, "f")
 	v := dst(highmir.NLoad)
 	if !rl.PointsTo(v, obj(1)) || !rl.PointsTo(v, 0) || rl.PointsTo(v, obj(2)) || !rl.EscapesToUnknown(obj(0)) || rl.EscapesToUnknown(obj(2)) || !rl.InCycle(obj(0)) { t.Error("effects of unknown code") }
 

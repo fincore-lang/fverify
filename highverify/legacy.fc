@@ -48,14 +48,18 @@ func (w *LegacyWork) of(m *ir.Module, v u32) u32 {
 	return w.val[v]
 }
 
+// home is the function of a value. A value that only the facts know belongs to the first one.
+func home(g const *highmir.Graph, v u32) u32 { if v >= g.ValueCount { return 0 }; return g.Values[v].Func }
+
 // Legacy runs the old analysis on the facts of `x`. `m` is overwritten.
 func Legacy(g const *highmir.Graph, x const *Analysis, p const *Planner, m *ir.Module, st *verify.AndersenState, w *LegacyWork) bool {
 	m.Reset("legacy", ir.LayoutX64())
 	w.Ok = false
-	for v := u32(0); v < g.ValueCount; v++ { w.val[v] = 0 }
+	if usize(x.Rel.fresh) > highmir.MaxValues { return false }
+	for v := u32(0); v < x.Rel.fresh; v++ { w.val[v] = 0 }
 	for o := usize(0); o < MaxObjects; o++ { w.site[o] = 0 }
 	for i := usize(0); i < MaxPlanSites; i++ { w.Tiers[i] = LegacyTier{} }
-	cells := m.AddGlobal("cells", m.Types.InternArray(ir.TyI64, highmir.MaxGlobals), ir.AddrGeneric, true, false)
+	cells := m.AddGlobal("cells", ir.TyI64, ir.AddrGeneric, true, false)
 	for f := u32(0); f < g.FuncCount; f++ {
 		var tys [64]u32
 		n := g.Funcs[f].ParamCount
@@ -71,11 +75,11 @@ func Legacy(g const *highmir.Graph, x const *Analysis, p const *Planner, m *ir.M
 		for i := usize(0); i < x.Rel.FactCnt; i++ {
 			q := x.Rel.Facts[i]
 			k := q.Kind
-			if (k == FAlloc || k == FAssign || k == FLoad || k == FGLoad) && g.Values[q.A].Func == f {
+			if (k == FAlloc || k == FAssign || k == FLoad || k == FGLoad) && home(g, q.A) == f && q.A != 0 {
 				ins := ir.Inst{Op: ir.OpCopy, TypeID: pty}
 				if k == FAlloc {
 					if q.B == 0 { continue } // the old analysis finds unknown callers itself
-					if x.Rel.ObjKind[q.B] == ObjFunc { ins.Op = ir.OpFuncAddr; ins.A = x.Rel.ObjOf[q.B] } else {
+					if x.Rel.ObjKind[q.B] == ObjFunc { ins.Op = ir.OpFuncAddr; ins.A = x.Rel.ObjOf[q.B] } else if x.Rel.ObjKind[q.B] == ObjCell { ins.Op = ir.OpAddrGlobal; ins.A = cells } else {
 						ins.Op = ir.OpAlloca
 						w.site[q.B] = m.AddAllocSite(f, ir.TyI64, 1)
 						ins.A = w.site[q.B]
@@ -91,9 +95,9 @@ func Legacy(g const *highmir.Graph, x const *Analysis, p const *Planner, m *ir.M
 				}
 				ins.Dst = w.of(m, q.A)
 				_ = m.Emit(b, ins)
-			} else if k == FStore && g.Values[q.C].Func == f {
+			} else if k == FStore && home(g, q.C) == f {
 				_ = m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: pty, A: w.of(m, q.A), B: w.of(m, q.C), C: q.B * 8})
-			} else if k == FGStore && g.Values[q.B].Func == f {
+			} else if k == FGStore && home(g, q.B) == f && q.B != 0 {
 				a := m.NewVal(pty)
 				_ = m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: a, TypeID: pty, A: cells})
 				_ = m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: pty, A: a, B: w.of(m, q.B)})

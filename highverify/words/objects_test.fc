@@ -1,0 +1,55 @@
+package words_test with Globals
+
+// Objects, slices and texts in the proofs.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/objects"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+const rangeSum = "func @f(%0: slice(u8)) -> u8 {\n  %1: usize = const 0\n  %2: usize = const 1\n  %3: u8 = const 0\n  %4: usize = field %0, 1\n  %5: u8 = loop (%6: {usize | ule(self, %4)} = %1, %7: u8 = %3) {\n    %8: bool = ult %6, %4\n    if %8 {\n      yield\n    } else {\n      break %7\n    }\n    %9: ptr(u8) = addr %0[%6]\n    %10: u8 = load %9\n    %11: u8 = bit_xor %7, %10\n    %12: usize = add.trap %6, %2\n    next %12, %11\n  }\n  ret %5\n}\n"
+
+const rangeLong = "func @f(%0: slice(u8)) -> u8 {\n  %1: usize = const 0\n  %2: usize = field %0, 2\n  %3: ptr(u8) = addr %0[%2]\n  %4: u8 = load %3\n  ret %4\n}\n"
+
+const halves = "func @f(%0: slice(u32)) -> slice(u32) {\n  %1: usize = field %0, 1\n  %2: usize = const 2\n  %3: usize = div %1, %2\n  %4: usize = field %0, 2\n  %5: slice(u32) = slice %0[%3, %1, %4]\n  ret %5\n}\n"
+
+const fresh = "func @f(%0: {usize | ule(self, 1000)}) -> u32 {\n  %1: ptr(struct(u8, u32)) = new\n  %2: u8 = const 1\n  %3: ptr(u32) = addr %1[%2]\n  %4: u32 = load %3\n  %5: slice(u64) = new_slice %0, %0\n  %6: str = text \"abc\"\n  %7: str = concat (%6, %6)\n  %8: usize = const 5\n  %9: u8 = elem %7[%8]\n  ret %4\n}\n"
+
+const maybeNil = "func @f(%0: bool) -> u8 {\n  %1: ptr(u8) = if %0 {\n    %2: ptr(u8) = new\n    yield %2\n  } else {\n    %3: ptr(u8) = nil\n    yield %3\n  }\n  %4: u8 = load %1\n  ret %4\n}\n"
+
+const checkedNil = "func @f(%0: ptr(u8)) -> u8 {\n  %1: ptr(u8) = nil\n  %2: bool = eq %0, %1\n  if %2 {\n    %3: u8 = const 0\n    ret %3\n  } else {\n    yield\n  }\n  %4: u8 = load %0\n  ret %4\n}\n"
+
+func TestProofsAboutSlices(t *testing.T) {
+	decide(t, rangeSum, 0)
+	if rep.Unknown != 0 || rep.Disproved != 0 || rep.Proven != rep.Total { t.Error("a loop over a slice needs no check") }
+	decide(t, rangeLong, 0)
+	if rep.Proven != 1 || rep.Unknown != 1 { t.Error("the capacity is no index, but the address is not nil") }
+	decide(t, halves, 0)
+	if rep.Proven != rep.Total { t.Error("length and capacity of a slice are in order") }
+	decide(t, fresh, 0)
+	if rep.Proven != rep.Total { t.Error("new objects are not nil, and the sizes are small") }
+	decide(t, maybeNil, 0)
+	if rep.Disproved != 1 { t.Error("nil for false") }
+	decide(t, checkedNil, 0)
+	if rep.Proven != rep.Total { t.Error("the branch excludes nil") }
+}
+
+// A complete proof never meets a trap.
+func TestProgramsWithObjects(t *testing.T) {
+	for i := u32(0); i < objects.Count; i++ {
+		p := objects.Get(i)
+		if !stored(const []byte(p.Text)) { t.Error(p.Name); return }
+		f, _ := g.FindFunc(const []byte("f"))
+		for bits := u32(32); bits <= 64; bits = bits * 2 {
+			lay := highmir.Words(bits)
+			_ = highverify.VerifyGraph[store.Memory](&mem, &w, &g, lay, Budget, &rep)
+			sure := rep.Complete && rep.Proven == rep.Total
+			if !rep.Complete { t.Error(p.Name) }
+			for k := usize(0); k < 4; k++ { if sure && p.Cases[k][2] == objects.Trap { t.Error(p.Name) } }
+			if !an.Run(&g, lay, f, Budget) { t.Error("analysis"); return }
+		}
+	}
+}

@@ -1,15 +1,15 @@
 // Memory that is live at the same time (`highverify/memory.fc`), stage A4.3.
 //
-// An object is live until its last use, or until the end if the result, a global cell or
-// memory of the caller can reach it. The payload counts: bytes of buffers and 8 bytes for
-// each field. Headers, alignment and local arrays are not included.
+// An object is live until its last use, or until the end if the result, a variable of the program
+// or memory of the caller can reach it. The bytes of an object are its elements in the layout of the
+// target. The rest of a slot, counters and local arrays are not included.
 //
-// Live objects of one allocation node: each needs a live reference. So there are not more of
-// them than live values that may point to the node. Values that are surely the same object (a
-// buffer and its slices) count once. A value from outside a loop that the loop uses is live
+// Live objects of one allocation node: each needs a live address. So there are not more of
+// them than addresses in live values that may point to the node. Values with the same addresses (a
+// slice and its parts) count once. A value from outside a loop that the loop uses is live
 // in the whole loop; a carried value is live from the start of the body to its last use. This
 // gives 1 for a buffer that is used in one iteration, and 2 if the next iteration
-// still has the previous buffer. If a field or a global cell may hold an object, then all
+// still has the previous buffer. If an object or a variable may hold an object, then all
 // objects that the node can create count as live.
 //
 // A call counts with two numbers of its callee: the peak during the call, and the memory that
@@ -122,6 +122,7 @@ type memWork struct {
 	same     [highmir.MaxValues]u32 // the first value that is surely the same object
 	stamp    [highmir.MaxValues]u32
 	stampNow u32
+	sumOf    [highmir.MaxValues]u32 // addresses of the live values of a class
 	vals     [maxPointers]u32
 	pts      [maxPointers]objSet
 	valCnt   usize
@@ -182,20 +183,21 @@ func (w *memWork) place(g const *highmir.Graph, r u32, loop u32, depth u32) decr
 			w.place(g, n.Else, loop, depth-1)
 			w.endPos[id] = w.tick()
 		} else if n.Op == highmir.NLoop {
-			w.place(g, n.Then, id, depth-1)
-			w.endPos[id] = w.tick()
+			// First the carried values: the body derives other values from them.
 			for k := u32(0); k < n.ArgCount; k++ {
 				v := g.Args[n.ArgStart+n.ArgCount+k]
 				w.def[v] = w.pos[id]
 				w.end[v] = w.pos[id]
 				w.same[v] = v
 			}
+			w.place(g, n.Then, id, depth-1)
+			w.endPos[id] = w.tick()
 		}
 		if n.Dst != 0 {
 			w.def[n.Dst] = w.endPos[id]
 			w.end[n.Dst] = w.endPos[id]
 			w.same[n.Dst] = n.Dst
-			if n.Op == highmir.NSlice { w.same[n.Dst] = w.same[n.A] }
+			if g.Derives(&n) { w.same[n.Dst] = w.same[n.A] }
 		}
 		id = n.Next
 	}
@@ -236,7 +238,7 @@ func (x *Analysis) layout(g const *highmir.Graph, f u32) {
 		for k := u32(0); k < n.ArgCount; k++ { w.use(g.Args[n.ArgStart+k], id) }
 	}
 	for v := u32(1); v < g.ValueCount; v++ {
-		if g.Values[v].Func != f || g.KindOf(g.TypeOf(v)) != highmir.TKRef { continue }
+		if g.Values[v].Func != f || !g.HasPointer(g.TypeOf(v)) { continue }
 		if w.valCnt >= maxPointers { w.full = true; return }
 		w.vals[w.valCnt] = v
 		w.stamp[v] = 0
@@ -259,7 +261,7 @@ func (x *Analysis) staying(g const *highmir.Graph, h u32) {
 		out := x.Rel.EscapesToGlobal(o) || x.Rel.EscapesToUnknown(o) || x.Rel.EscapesToResult(h, o)
 		for k := u32(0); k < g.Funcs[h].ParamCount && !out; k++ {
 			v := g.Param(h, k)
-			if g.KindOf(g.TypeOf(v)) != highmir.TKRef { continue }
+			if !g.HasPointer(g.TypeOf(v)) { continue }
 			for q := u32(1); q < x.Rel.ObjCount && !out; q++ { out = x.Rel.PointsTo(v, q) && x.Rel.May(RReach, q, o, 0) }
 		}
 		if out { s.add(o) }
@@ -279,11 +281,11 @@ func (x *Analysis) heldOutside(g const *highmir.Graph, h u32) bool {
 		if !s.has(o) { continue }
 		for k := u32(0); k < g.Funcs[h].ParamCount; k++ {
 			v := g.Param(h, k)
-			if g.KindOf(g.TypeOf(v)) == highmir.TKRef && x.Rel.PointsTo(v, o) { return true }
+			if g.HasPointer(g.TypeOf(v)) && x.Rel.PointsTo(v, o) { return true }
 		}
 		for i := usize(0); i < x.Rel.FactCnt; i++ {
 			q := x.Rel.Facts[i]
-			if q.Kind == FStore && !x.inTree(h, g.Values[q.C].Func) && x.Rel.PointsTo(q.C, o) { return true }
+			if q.Kind == FStore && (q.C >= g.ValueCount || !x.inTree(h, g.Values[q.C].Func)) && x.Rel.PointsTo(q.C, o) { return true }
 		}
 	}
 	return false
@@ -324,8 +326,11 @@ func (x *Analysis) collect(g const *highmir.Graph, f u32) {
 			it.set.add(o)
 			it.held = x.inMemory(o)
 			it.size[Slots] = 1
-			if n.Op == highmir.NNewObj { it.size[Bytes] = u64(n.Imm) * highmir.FieldBytes } else {
-				it.size[Bytes] = times(x.upper(p.Facts, p.Term), u64(n.Imm))
+			each := g.SizeIn(g.ElemOfSite(p.Node), x.Lay)
+			room := maxStride
+			if each > 1 { room = maxStride / each }
+			if n.Op == highmir.NNew { it.size[Bytes] = each } else {
+				it.size[Bytes] = times(x.upperIn(p.Facts, p.Term, room), each)
 				for k := u32(0); k < vc.ObCount; k++ {
 					ob := vc.Obs[k]
 					if ob.Kind != ObSize || ob.Node != p.Node { continue }
@@ -361,7 +366,7 @@ func (x *Analysis) collect(g const *highmir.Graph, f u32) {
 
 // alive bounds the executions of item `i` whose objects are live at position `p`. Value
 // `skip` does not exist yet.
-func (w *memWork) alive(i usize, p u32, skip u32) u64 {
+func (w *memWork) alive(g const *highmir.Graph, i usize, p u32, skip u32) u64 {
 	it := &w.items[i]
 	if it.held {
 		if p >= it.start { return it.exec }
@@ -373,9 +378,14 @@ func (w *memWork) alive(i usize, p u32, skip u32) u64 {
 		v := w.vals[k]
 		if v == skip || p < w.def[v] || p > w.end[v] || !w.pts[k].meets(&it.set) { continue }
 		c := w.same[v]
-		if w.stamp[c] == w.stampNow { continue }
-		w.stamp[c] = w.stampNow
-		n++
+		if w.stamp[c] != w.stampNow { w.stamp[c] = w.stampNow; w.sumOf[c] = 0 }
+		// Not more than the first value had, and not more than the live ones have together.
+		all := g.Pointers(g.TypeOf(c))
+		old := w.sumOf[c]
+		new := old + g.Pointers(g.TypeOf(v))
+		if new > all { new = all }
+		w.sumOf[c] = new
+		n += u64(new - old)
 	}
 	return least(n, it.exec)
 }
@@ -387,7 +397,7 @@ func (w *memWork) add(c clause) {
 }
 
 // clausesOf adds a clause for every point of `f` where memory can grow, and one for its end.
-func (x *Analysis) clausesOf(f u32) {
+func (x *Analysis) clausesOf(g const *highmir.Graph, f u32) {
 	w := &x.mem
 	for q := usize(0); q < w.itemCnt; q++ {
 		at := w.items[q]
@@ -397,7 +407,7 @@ func (x *Analysis) clausesOf(f u32) {
 		// Ret <= Peak, so the state after a call needs no clause of its own.
 		if at.call { skip = at.dst }
 		for i := usize(0); i < w.itemCnt; i++ {
-			n := w.alive(i, at.pos, skip)
+			n := w.alive(g, i, at.pos, skip)
 			// During the call only the objects of earlier executions exist.
 			if i == q && at.call && at.exec != Endless { n = least(n, at.exec-1) }
 			if i == q { w.items[i].fresh = n == 0 || (!at.call && n == 1) }
@@ -422,8 +432,9 @@ func (x *Analysis) clausesOf(f u32) {
 		w.add(c)
 	}
 	r := clause{ret: true}
-	// The result refers to one object, so only the largest of the objects that nothing else
-	// holds can stay.
+	// Each address in the result refers to one object. So for each of them only the largest of
+	// the objects that nothing else holds can stay.
+	many := u64(g.Pointers(g.Funcs[f].Result))
 	var best [2]u64
 	var last u64 = 0
 	for i := usize(0); i < w.itemCnt; i++ {
@@ -431,7 +442,7 @@ func (x *Analysis) clausesOf(f u32) {
 		if !it.set.meets(&w.keep[f]) { continue }
 		if !it.held {
 			if it.exec == 0 { continue }
-			if it.rec { last = 1 }
+			if it.rec { last = many }
 			for d := usize(0); d < 2; d++ { best[d] = most(best[d], it.size[d]) }
 			continue
 		}
@@ -440,7 +451,7 @@ func (x *Analysis) clausesOf(f u32) {
 		for d := usize(0); d < 2; d++ { r.own[d] = plus(r.own[d], times(n, it.size[d])) }
 	}
 	r.groups = plus(r.groups, last)
-	for d := usize(0); d < 2; d++ { r.own[d] = plus(r.own[d], best[d]) }
+	for d := usize(0); d < 2; d++ { r.own[d] = plus(r.own[d], times(many, best[d])) }
 	w.add(r)
 }
 
@@ -599,7 +610,7 @@ func (x *Analysis) Instances(g const *highmir.Graph, root u32, o u32) u64 {
 				}
 				w.items[k] = it
 			}
-			x.clausesOf(h)
+			x.clausesOf(g, h)
 			if w.full { fits = false }
 		}
 		depth := x.Funcs[f].Depth
@@ -637,7 +648,7 @@ func (x *Analysis) solveGroup(g const *highmir.Graph, f u32) {
 				it := &w.items[k]
 				if !it.call { w.Sites[x.Rel.ObjectOf(it.node)] = SiteInfo{Known: true, Bytes: it.size[Bytes], Exec: it.exec, Reuse: true} }
 			}
-			x.clausesOf(h)
+			x.clausesOf(g, h)
 			x.store(h)
 			c := x.costOf(g, g.Funcs[h].Body, highmir.MaxDepth)
 			for k := usize(0); k < 3; k++ { w.own[k] = most(w.own[k], c.all.sum[k]) }

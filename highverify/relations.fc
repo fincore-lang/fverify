@@ -4,7 +4,7 @@
 // file only extracts facts and answers questions about the result.
 //
 // Objects are numbered: 0 stands for all memory outside the analysis, then come the
-// allocation nodes, the functions and the global cells. One number stands for all objects
+// allocation nodes, the functions and the variables of the program. One number stands for all objects
 // that its node creates, so every answer is "may". A missing tuple excludes a possibility
 // only if the analysis is complete. Otherwise each May function answers true.
 //
@@ -41,7 +41,7 @@ const (
 
 	// Derived relations, as relation numbers of the node
 	RPointsTo u32 = 14 // (value, object)
-	RHeap     u32 = 15 // (object, field, object); field 64 = any
+	RHeap     u32 = 15 // (object, field, object); see fieldOf, 64 = any
 	RTarget   u32 = 16 // (call, function); AnyFunc = a function outside the graph
 	ROutside  u32 = 17 // (object) that unknown code can reach
 	RReach    u32 = 18 // (object, object) over one or more fields
@@ -62,12 +62,12 @@ const (
 		"    d0(v0, v1) :- i1(v0, v2), d0(v2, v1)\n" +
 		"    d0(v0, v1) :- i2(v0, v2, v3), d0(v2, v4), d1(v4, v3, v1)\n" +
 		"    d0(v0, v1) :- i2(v0, v2, _), d0(v2, v4), d1(v4, 64, v1)\n" +
+		"    d0(v0, v1) :- i2(v0, v2, 64), d0(v2, v4), d1(v4, _, v1)\n" +
 		"    d1(v0, v1, v2) :- i3(v3, v1, v4), d0(v3, v0), d0(v4, v2)\n" +
 		"    d1(0, 64, 0)\n" +
-		// Global cells; their first content is unknown.
-		"    d1(v0, 0, v1) :- i11(v0, v2), d0(v2, v1)\n" +
-		"    d0(v0, v1) :- i12(v0, v2), d1(v2, 0, v1)\n" +
-		"    d0(v0, 0) :- i12(v0, _)\n" +
+		// Variables; Extract says that their first content is unknown.
+		"    d1(v0, 64, v1) :- i11(v0, v2), d0(v2, v1)\n" +
+		"    d0(v0, v1) :- i12(v0, v2), d1(v2, _, v1)\n" +
 		// Calls
 		"    d2(v0, v1) :- i5(v0, v1)\n" +
 		"    d2(v0, v1) :- i6(v0, v2), d0(v2, v3), i13(v3, v1)\n" +
@@ -119,7 +119,10 @@ type Relate struct {
 	ObjFn    [MaxObjects]u32 // function of an allocation node
 	ObjCount u32
 	nodeObj  [highmir.MaxNodes]u32
-	cellObj  [highmir.MaxGlobals]u32
+	cellObj  [highmir.MaxStatics]u32
+	blurred  bool // package unsafe: a field can be reached under another type
+	numberObj u32
+	fresh    u32 // number for a value that is not in the graph
 	mark     [highmir.MaxTuples]bool
 }
 
@@ -170,9 +173,24 @@ func (r *Relate) Solve() bool {
 }
 
 // pointer reports whether a value of this type can refer to an object or a function.
-func pointer(g const *highmir.Graph, v u32) bool {
-	k := g.KindOf(g.TypeOf(v))
-	return k == highmir.TKRef || k == highmir.TKFn
+func pointer(g const *highmir.Graph, v u32) bool { return g.KindOf(g.TypeOf(v)) == highmir.TKFn || g.HasPointer(g.TypeOf(v)) }
+
+const anyField u32 = 64
+
+// fieldOf names the place that `p` is the address of: the number of the field and of its
+// neighbours in the innermost structure. Two addresses of one place have the same name, or one
+// of them has no name. A structure or an array has several
+// places, so it has no name.
+func (r const *Relate) fieldOf(g const *highmir.Graph, p u32) u32 {
+	id := g.Values[p].Def
+	n := g.Nodes[id]
+	if r.blurred || n.Dst != p || (n.Op != highmir.NAddr && n.Op != highmir.NVarAddr) || n.ArgCount == 0 { return anyField }
+	k0 := g.KindOf(g.Types[g.TypeOf(p)].Elem)
+	if k0 != highmir.TKPtr && k0 != highmir.TKSlice && k0 != highmir.TKStr { return anyField }
+	if n.Op == highmir.NAddr && n.ArgCount == 1 && g.KindOf(g.TypeOf(n.A)) == highmir.TKSlice { return anyField }
+	ty, k := g.LastStep(&n)
+	if ty == highmir.TNone { return anyField }
+	return 65 + (g.Types[ty].Len%200)*256 + k%256
 }
 
 func (r *Relate) assign(g const *highmir.Graph, to u32, from u32) {
@@ -180,8 +198,17 @@ func (r *Relate) assign(g const *highmir.Graph, to u32, from u32) {
 }
 
 func (r *Relate) cell(k u32) u32 {
-	if r.cellObj[k] == 0 { r.cellObj[k] = r.NewObject(ObjCell, k, 0) }
+	if r.cellObj[k] == 0 {
+		r.cellObj[k] = r.NewObject(ObjCell, k, 0)
+		r.Fact(FGStore, r.cellObj[k], 0, 0) // value 0 stands for everything that the code before left
+	}
 	return r.cellObj[k]
+}
+
+// numbers is the object for addresses that became numbers.
+func (r *Relate) numbers() u32 {
+	if r.numberObj == 0 { r.numberObj = r.NewObject(ObjCell, 0xFFFFFFFF, 0) }
+	return r.numberObj
 }
 
 func (r *Relate) extract(g const *highmir.Graph, f u32, reg u32, ifDst u32, loop u32, depth u32) decreases(depth) {
@@ -202,14 +229,30 @@ func (r *Relate) extract(g const *highmir.Graph, f u32, reg u32, ifDst u32, loop
 		} else if op == highmir.NLoop {
 			for k := u32(0); k < n.ArgCount; k++ { r.assign(g, g.Args[n.ArgStart+n.ArgCount+k], g.Args[n.ArgStart+k]) }
 			r.extract(g, f, n.Then, 0, id, depth-1)
-		} else if op == highmir.NNewBuf || op == highmir.NNewObj {
+		} else if highmir.Allocates(op) {
 			r.nodeObj[id] = r.NewObject(ObjSite, id, f)
 			r.Fact(FAlloc, n.Dst, r.nodeObj[id], 0)
-		} else if op == highmir.NSlice { r.assign(g, n.Dst, n.A) } else if op == highmir.NLoad {
-			r.Fact(FLoad, n.Dst, n.A, n.Imm)
-		} else if op == highmir.NStore { r.Fact(FStore, n.A, n.Imm, n.B) } else if op == highmir.NGlobalLoad {
-			r.Fact(FGLoad, n.Dst, r.cell(n.Imm), 0)
-		} else if op == highmir.NGlobalStore { r.Fact(FGStore, r.cell(n.Imm), n.A, 0) } else if op == highmir.NFuncRef {
+		} else if op == highmir.NLoad { if pointer(g, n.Dst) { r.Fact(FLoad, n.Dst, n.A, r.fieldOf(g, n.A)) } } else if op == highmir.NStore {
+			if pointer(g, n.B) { r.Fact(FStore, n.A, r.fieldOf(g, n.A), n.B) }
+		} else if op == highmir.NCopy {
+			if g.HasPointer(g.Types[g.TypeOf(n.A)].Elem) {
+				r.Fact(FLoad, r.fresh, n.B, anyField)
+				r.Fact(FStore, n.A, anyField, r.fresh)
+				r.fresh++
+			}
+		} else if op == highmir.NVarGet { if pointer(g, n.Dst) { r.Fact(FGLoad, n.Dst, r.cell(n.Imm), 0) } } else if op == highmir.NVarSet {
+			if pointer(g, n.A) { r.Fact(FGStore, r.cell(n.Imm), n.A, 0) }
+		} else if op == highmir.NVarAddr { r.Fact(FAlloc, n.Dst, r.cell(n.Imm), 0) } else if op == highmir.NPtrInt {
+			// A number is no address for the collector of Go either, but unsafe_ptr can bring it back.
+			r.Fact(FGStore, r.numbers(), n.A, 0)
+		} else if op == highmir.NIntPtr {
+			r.Fact(FGLoad, n.Dst, r.numbers(), 0)
+			r.Fact(FAlloc, n.Dst, 0, 0)
+		} else if op == highmir.NMake { for k := u32(0); k < n.ArgCount; k++ { if pointer(g, g.Args[n.ArgStart+k]) { r.assign(g, n.Dst, g.Args[n.ArgStart+k]) } } } else if op == highmir.NSlice || op == highmir.NAddr || op == highmir.NField || op == highmir.NElem || op == highmir.NWith || op == highmir.NWithElem || highmir.IsUnsafe(op) {
+			r.assign(g, n.Dst, n.A)
+			if op == highmir.NWith && pointer(g, n.B) { r.assign(g, n.Dst, n.B) }
+			if op == highmir.NWithElem && pointer(g, n.C) { r.assign(g, n.Dst, n.C) }
+		} else if op == highmir.NFuncRef {
 			// Function objects are numbered before the bodies.
 			r.Fact(FAlloc, n.Dst, n.Callee+1, 0)
 		} else if op == highmir.NCall || op == highmir.NCallInd {
@@ -228,7 +271,12 @@ func (r *Relate) extract(g const *highmir.Graph, f u32, reg u32, ifDst u32, loop
 func (r *Relate) Extract(g const *highmir.Graph, root u32) {
 	r.Clear()
 	for i := u32(0); i < g.NodeCount; i++ { r.nodeObj[i] = 0 }
-	for i := u32(0); i < highmir.MaxGlobals; i++ { r.cellObj[i] = 0 }
+	for i := usize(0); i < highmir.MaxStatics; i++ { r.cellObj[i] = 0 }
+	r.numberObj = 0
+	r.fresh = g.ValueCount
+	r.blurred = false
+	for id := u32(1); id < g.NodeCount; id++ { if highmir.IsUnsafe(g.Nodes[id].Op) && !r.Skip[g.Regions[g.Nodes[id].In].Func] { r.blurred = true } }
+	r.Fact(FAlloc, 0, 0, 0)
 	for f := u32(0); f < g.FuncCount; f++ {
 		o := r.NewObject(ObjFunc, f, f)
 		r.Fact(FFunc, o, f, 0)
@@ -272,10 +320,21 @@ func (r const *Relate) EscapesToResult(f u32, o u32) bool { return r.May(RReturn
 
 func (r const *Relate) EscapesToGlobal(o u32) bool {
 	if !r.Complete { return true }
-	for k := u32(0); k < highmir.MaxGlobals; k++ {
+	if r.numberObj != 0 && r.May(RReach, r.numberObj, o, 0) { return true }
+	for k := usize(0); k < highmir.MaxStatics; k++ {
 		if r.cellObj[k] != 0 && r.May(RReach, r.cellObj[k], o, 0) { return true }
 	}
 	return false
+}
+
+// HeldBy marks the objects in whose memory an address of `o` can be.
+func (r const *Relate) HeldBy(o u32, out *[MaxObjects]bool) {
+	for h := usize(0); h < MaxObjects; h++ { out[h] = !r.Complete }
+	if !r.Complete { return }
+	for i := u32(0); i < r.In.Rel.Tuples(); i++ {
+		rel, _, _ := r.In.Rel.Step(i, 0)
+		if rel == RHeap && r.In.Rel.Column(i, 2) == o { out[r.In.Rel.Column(i, 0)] = true }
+	}
 }
 
 // EscapesToUnknown: memory of the caller of root, or an unknown function, can hold `o`.
