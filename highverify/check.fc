@@ -1,0 +1,410 @@
+// Decisions, certificates and verified publication (`highverify/check.fc`).
+//
+// Every obligation ends as one of three results:
+//   Proven     a certificate was accepted by fsolve/rup, which does not use the solver
+//   Disproved  the High-MIR interpreter failed at this very place for concrete arguments
+//   Unknown    neither; the reason says why
+//
+// A stored proof belongs to a body ID, a logic version and the exact claim. The claim names
+// the spec IDs of the callees but not their bodies. So the proofs of a caller stay valid when
+// a callee gets another body with the same spec, and no proof fits a changed contract.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/blake3"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fsolve/cdcl"
+	"github.com/fincore-lang/fsolve/cnf"
+	"github.com/fincore-lang/fsolve/rup"
+)
+
+const (
+	Proven    u8 = 1
+	Disproved u8 = 2
+	Unknown   u8 = 3
+
+	WhyNone       u8 = 0
+	WhyBudget     u8 = 1 // the solver used all conflicts of its budget, or its memory
+	WhyTooLarge   u8 = 2 // the obligation does not fit in a table
+	WhyAbstract   u8 = 3 // the candidate did not fail in the interpreter
+	WhyCheck      u8 = 4 // the checker refused the certificate of the solver
+	WhyStore      u8 = 5 // the proof could not be stored
+
+	MaxArgsShown usize = 8
+
+	RecordVersion u32 = 1
+	recordItem    usize = 65 // status, claim hash, proof ID
+
+	// Profiles of Compile
+	Static  u8 = 1 // every refinement must be proven
+	Checked u8 = 2 // each check stays in the code; proofs are optional
+)
+
+type Result struct {
+	Status u8
+	Why    u8
+	Reused bool
+	Claim  [32]byte // BLAKE3 of the claim
+	Proof  [32]byte // valid when Proven
+	Args   [MaxArgsShown]u8 // valid when Disproved
+	ArgN   u32
+}
+
+type Report struct {
+	Results  [MaxObs]Result // of the function that was verified last
+	Kinds    [MaxObs]u8
+	Count    u32
+	Complete bool // false: the obligations could not be generated
+
+	// Totals since Clear
+	Total     u32
+	Proven    u32
+	Reused    u32 // proven with a stored certificate that was checked again
+	Solved    u32 // runs of the solver
+	Disproved u32
+	Unknown   u32
+	BadCerts  u32 // stored proofs for the right claim with a wrong certificate
+	Open      u32 // refinements that are not proven
+	// The first open refinement
+	OpenFunc  u32
+	OpenKind  u8
+	OpenWhat  Result
+}
+
+func (r *Report) Clear() {
+	r.Count = 0
+	r.Complete = true
+	r.Total = 0
+	r.Proven = 0
+	r.Reused = 0
+	r.Solved = 0
+	r.Disproved = 0
+	r.Unknown = 0
+	r.BadCerts = 0
+	r.Open = 0
+}
+
+type Work struct {
+	St    store.Work
+	vc    VC
+	claim Claim
+	blast Blast
+	sat   cdcl.Solver
+	chk   rup.Checker
+	in    highmir.Interp
+	obj   [highmir.MaxBlob]byte
+	rec   [MaxObs * recordItem]byte
+	graph highmir.Graph
+}
+
+func WhyText(why u8) string {
+	if why == WhyNone { return "none" }
+	if why == WhyBudget { return "the solver budget is exhausted" }
+	if why == WhyTooLarge { return "the obligation does not fit in a table" }
+	if why == WhyAbstract { return "the contract of a callee or the content of an array is not enough to decide; a candidate did not fail in the interpreter" }
+	if why == WhyCheck { return "the certificate was refused by the checker" }
+	if why == WhyStore { return "the proof could not be stored" }
+	return "unknown"
+}
+
+// prepare builds the claim and its hash for obligation `k` of the generated function.
+func (w *Work) prepare(specs const [][32]byte, k u32, hash *[32]byte) bool {
+	if !w.claim.Build(&w.vc, &w.vc.Obs[k], specs) { return false }
+	*hash = blake3.Sum(w.claim.Bytes())
+	return true
+}
+
+// accept checks `cert` for the obligation of the last `prepare`.
+func (w *Work) accept(k u32, cert const []byte) bool {
+	return w.blast.Build(&w.vc, &w.vc.Obs[k], &w.claim) && w.chk.Check(&w.blast.F, cert)
+}
+
+// CheckCertificate decides whether `cert` proves obligation `k` of function `f`. It builds
+// the obligation from the graph.
+func CheckCertificate(w *Work, g const *highmir.Graph, f u32, k u32, cert const []byte) bool {
+	if !highmir.Validate(g, &w.St.Check) || !w.St.Ids.Compute(g) || !w.vc.Generate(g, f) || k >= w.vc.ObCount { return false }
+	var h [32]byte
+	return w.prepare(w.St.Ids.Spec[:], k, &h) && w.accept(k, cert)
+}
+
+// confirm runs the candidate of the solver in the interpreter.
+func (w *Work) confirm(g const *highmir.Graph, f u32, k u32, r *Result) bool {
+	n := g.Funcs[f].ParamCount
+	if n > 64 { return false }
+	var args [64]u64
+	for i := u32(0); i < w.claim.count; i++ {
+		t := w.claim.order[i]
+		x := w.vc.Terms[t]
+		if x.Op != TVar || x.A == 0 || x.A > n { continue }
+		bits := usize(8)
+		if x.Bool { bits = 1 }
+		for b := usize(0); b < bits; b++ {
+			if w.sat.Value(cnf.VarOf(w.blast.bits[t][b])) { args[x.A-1] |= u64(1) << u64(b) }
+		}
+	}
+	out := w.in.Run(g, f, args[:n], 1000000)
+	if out.Status != highmir.RunTrap { return false }
+	ob := w.vc.Obs[k]
+	hit := false
+	if ob.Kind == ObParam { hit = out.Trap == highmir.TrapParam && out.Site == ob.Node && out.Func+1 == ob.Uses }
+	if ob.Kind == ObResult { hit = out.Trap == highmir.TrapResult && out.Func == f }
+	if ob.Kind == ObRefine { hit = out.Trap == highmir.TrapRefine && out.Node == ob.Node }
+	if ob.Kind == ObYield { hit = out.Trap == highmir.TrapYield && out.Node == ob.Node }
+	if ob.Kind == ObOverflow { hit = out.Trap == highmir.TrapOverflow && out.Node == ob.Node }
+	if ob.Kind == ObBounds { hit = out.Trap == highmir.TrapBounds && out.Node == ob.Node }
+	r.ArgN = n
+	for i := usize(0); i < MaxArgsShown && i < usize(n); i++ { r.Args[i] = u8(args[i]) }
+	return hit
+}
+
+// decide runs the solver. After Proven the certificate is in w.sat.Cert.
+func (w *Work) decide(g const *highmir.Graph, f u32, k u32, budget u32, r *Result) {
+	r.Status = Unknown
+	if !w.blast.Build(&w.vc, &w.vc.Obs[k], &w.claim) { r.Why = WhyTooLarge; return }
+	a := w.sat.Solve(&w.blast.F, budget)
+	if a == cdcl.Unsat {
+		if w.chk.Check(&w.blast.F, w.sat.Cert[:w.sat.CertLen]) { r.Status = Proven } else { r.Why = WhyCheck }
+	} else if a == cdcl.Sat {
+		if w.confirm(g, f, k, r) { r.Status = Disproved } else { r.Why = WhyAbstract }
+	} else {
+		r.Why = WhyBudget
+	}
+}
+
+// findProof looks for a stored proof of the prepared claim and checks its certificate again.
+func findProof[S store.Store](s *S, w *Work, body const *[32]byte, k u32, rep *Report, id *[32]byte) bool {
+	for i := u32(0); i < 65536; i++ {
+		if !s.GetReferrer(body, store.RoleSubject, i, id) { return false }
+		n, ok := s.GetObject(id, store.KindProof, w.obj[:])
+		if !ok { continue }
+		got := blake3.Sum(w.obj[:n])
+		if !highmir.SameId(&got, id) || !highmir.ProofIs(w.obj[:n], const []byte(Logic), body, w.claim.Bytes()) { continue }
+		a, b, okC := highmir.ProofCertificate(w.obj[:n])
+		if okC && w.accept(k, w.obj[a:b]) { return true }
+		rep.BadCerts++
+	}
+	return false
+}
+
+// verifyFunc decides every obligation of `f`. The graph is valid and w.St.Ids is computed.
+func verifyFunc[S store.Store](s *S, w *Work, g const *highmir.Graph, f u32, budget u32, rep *Report) {
+	rep.Count = 0
+	rep.Complete = w.vc.Generate(g, f)
+	body := w.St.Ids.Body[f]
+	if !rep.Complete {
+		if rep.Open == 0 { rep.OpenFunc = f; rep.OpenKind = 0; rep.OpenWhat = Result{Status: Unknown, Why: WhyTooLarge} }
+		rep.Open++
+		rep.Unknown++
+		rep.Total++
+		return
+	}
+	for k := u32(0); k < w.vc.ObCount; k++ {
+		var r Result
+		if !w.prepare(w.St.Ids.Spec[:], k, &r.Claim) {
+			r.Status = Unknown
+			r.Why = WhyTooLarge
+		} else if findProof[S](s, w, &body, k, rep, &r.Proof) {
+			r.Status = Proven
+			r.Reused = true
+		} else {
+			rep.Solved++
+			w.decide(g, f, k, budget, &r)
+			if r.Status == Proven {
+				p := highmir.Proof{Logic: const []byte(Logic), Subject: body, Claim: w.claim.Bytes(), Assumptions: w.claim.Specs[:w.claim.SpecCnt], Certificate: w.sat.Cert[:w.sat.CertLen]}
+				if store.PutProof[S](s, &w.St, p, &r.Proof) != store.Ok { r.Status = Unknown; r.Why = WhyStore }
+			}
+		}
+		kind := w.vc.Obs[k].Kind
+		rep.Results[k] = r
+		rep.Kinds[k] = kind
+		rep.Count++
+		rep.Total++
+		if r.Status == Proven { rep.Proven++ } else if r.Status == Disproved { rep.Disproved++ } else { rep.Unknown++ }
+		if r.Reused { rep.Reused++ }
+		if r.Status != Proven && IsRefinement(kind) {
+			if rep.Open == 0 { rep.OpenFunc = f; rep.OpenKind = kind; rep.OpenWhat = r }
+			rep.Open++
+		}
+	}
+}
+
+// VerifyGraph decides the obligations of all functions with the proofs in `s` and stores new
+// proofs. The bodies must already be in the store. The results of one function at a time are
+// in rep.Results; use VerifyOne for a chosen function.
+func VerifyGraph[S store.Store](s *S, w *Work, g const *highmir.Graph, budget u32, rep *Report) bool {
+	rep.Clear()
+	if !highmir.Validate(g, &w.St.Check) || !w.St.Ids.Compute(g) { rep.Complete = false; return false }
+	all := true
+	for f := u32(0); f < g.FuncCount; f++ {
+		verifyFunc[S](s, w, g, f, budget, rep)
+		if !rep.Complete { all = false }
+	}
+	rep.Complete = all
+	return true
+}
+
+func VerifyOne[S store.Store](s *S, w *Work, g const *highmir.Graph, f u32, budget u32, rep *Report) bool {
+	rep.Clear()
+	if !highmir.Validate(g, &w.St.Check) || !w.St.Ids.Compute(g) || f >= g.FuncCount { rep.Complete = false; return false }
+	verifyFunc[S](s, w, g, f, budget, rep)
+	return rep.Complete
+}
+
+const (
+	RecordOk       u8 = 0
+	RecordMissing  u8 = 1 // there is no record for this body and logic
+	RecordCount    u8 = 2 // the record has more or fewer obligations than the body
+	RecordClaim    u8 = 3 // an obligation was changed, for example made weaker
+	RecordOpen     u8 = 4 // a refinement has no proof
+	RecordProof    u8 = 5 // a proof is missing, has another claim or a wrong certificate
+	RecordGraph    u8 = 6 // the graph or its obligations cannot be built
+)
+
+func RecordText(code u8) string {
+	if code == RecordOk { return "ok" }
+	if code == RecordMissing { return "the body has no verification record" }
+	if code == RecordCount { return "the record does not have all obligations of the body" }
+	if code == RecordClaim { return "an obligation in the record differs from the obligation of the body" }
+	if code == RecordOpen { return "a refined type is not proven" }
+	if code == RecordProof { return "a proof is missing or its certificate is not valid for the obligation" }
+	if code == RecordGraph { return "the obligations cannot be built" }
+	return "unknown"
+}
+
+// putRecord stores which proof answers each obligation of the body verified last.
+func putRecord[S store.Store](s *S, w *Work, body const *[32]byte, rep const *Report) bool {
+	n := usize(rep.Count) * recordItem
+	for k := usize(0); k < usize(rep.Count); k++ {
+		r := &rep.Results[k]
+		at := k * recordItem
+		w.rec[at] = r.Status
+		for i := usize(0); i < 32; i++ {
+			w.rec[at+1+i] = r.Claim[i]
+			w.rec[at+33+i] = r.Proof[i]
+		}
+	}
+	return store.PutDerived[S](s, body, store.DerivedCertificate, const []byte(Logic), RecordVersion, w.rec[:n]) == store.Ok
+}
+
+// checkFunc compares the record of `f` with obligations that it builds again.
+func checkFunc[S store.Store](s *S, w *Work, g const *highmir.Graph, f u32) u8 {
+	body := w.St.Ids.Body[f]
+	if !w.vc.Generate(g, f) { return RecordGraph }
+	n, ok := s.GetDerived(&body, store.DerivedCertificate, const []byte(Logic), RecordVersion, w.rec[:])
+	if !ok { return RecordMissing }
+	if n != usize(w.vc.ObCount)*recordItem { return RecordCount }
+	for k := u32(0); k < w.vc.ObCount; k++ {
+		var h [32]byte
+		if !w.prepare(w.St.Ids.Spec[:], k, &h) { return RecordGraph }
+		at := usize(k) * recordItem
+		var claimed [32]byte
+		var id [32]byte
+		for i := usize(0); i < 32; i++ { claimed[i] = w.rec[at+1+i]; id[i] = w.rec[at+33+i] }
+		if !highmir.SameId(&h, &claimed) { return RecordClaim }
+		if w.rec[at] != Proven {
+			if IsRefinement(w.vc.Obs[k].Kind) { return RecordOpen }
+			continue // the operation keeps its own check
+		}
+		m, okP := s.GetObject(&id, store.KindProof, w.obj[:])
+		if !okP { return RecordProof }
+		got := blake3.Sum(w.obj[:m])
+		a, b, okC := highmir.ProofCertificate(w.obj[:m])
+		if !highmir.SameId(&got, &id) || !highmir.ProofIs(w.obj[:m], const []byte(Logic), &body, w.claim.Bytes()) || !okC || !w.accept(k, w.obj[a:b]) { return RecordProof }
+	}
+	return RecordOk
+}
+
+// CheckGraph accepts a graph as verified only if every function has a complete record with
+// valid certificates. It does not run the solver and trusts nothing in the store.
+func CheckGraph[S store.Store](s *S, w *Work, g const *highmir.Graph, badFunc *u32) u8 {
+	if !highmir.Validate(g, &w.St.Check) || !w.St.Ids.Compute(g) { return RecordGraph }
+	for f := u32(0); f < g.FuncCount; f++ {
+		if e := checkFunc[S](s, w, g, f); e != RecordOk { *badFunc = f; return e }
+	}
+	return RecordOk
+}
+
+// CheckHead is CheckGraph for the stored snapshot behind `head`.
+func CheckHead[S store.Store](s *S, w *Work, head const []byte, badFunc *u32) u8 {
+	if store.LoadHead[S](s, &w.St, head, &w.graph) != store.Ok { return RecordGraph }
+	return CheckGraph[S](s, w, &w.graph, badFunc)
+}
+
+const (
+	MachineTest = "machine-test"
+
+	TestPending u8 = 0 // this instance was never tested, or a part of it was replaced
+	TestPassed  u8 = 1
+	TestFailed  u8 = 2
+)
+
+// SetMachineTest records the result of running the machine code of one instance.
+func SetMachineTest[S store.Store](s *S, inst const *[32]byte, result u8) bool {
+	b := [1]byte{result}
+	return store.PutDerived[S](s, inst, store.DerivedMachineCode, const []byte(MachineTest), 1, b[:]) == store.Ok
+}
+
+// GetMachineTest returns TestPending when there is no result for exactly this instance.
+func GetMachineTest[S store.Store](s *S, inst const *[32]byte) u8 {
+	var b [1]byte
+	n, ok := s.GetDerived(inst, store.DerivedMachineCode, const []byte(MachineTest), 1, b[:])
+	if !ok || n != 1 { return TestPending }
+	return b[0]
+}
+
+const (
+	PublishOk      u8 = 0
+	PublishStore   u8 = 1 // the store refused the graph or a write
+	PublishOpen    u8 = 2 // a refinement is disproved or unknown; see the report
+	PublishRecord  u8 = 3 // the final check refused a record
+)
+
+// PublishVerified verifies `g` under the head `<head>.draft` and moves `head` only when every
+// refined type of every function is proven and CheckGraph accepts the result. Instances
+// without a machine test result are marked as pending.
+func PublishVerified[S store.Store](s *S, w *Work, g const *highmir.Graph, head const []byte, budget u32, rep *Report) (u64, u8) {
+	var draft [store.MaxName]byte
+	suffix := const []byte(".draft")
+	if len(head) == 0 || len(head)+len(suffix) > len(draft) { return 0, PublishStore }
+	for i := usize(0); i < len(head); i++ { draft[i] = head[i] }
+	for i := usize(0); i < len(suffix); i++ { draft[len(head)+i] = suffix[i] }
+	rep.Clear()
+	if _, e := store.PublishGraph[S](s, &w.St, g, draft[:len(head)+len(suffix)]); e != store.Ok { return 0, PublishStore }
+	for f := u32(0); f < g.FuncCount; f++ {
+		verifyFunc[S](s, w, g, f, budget, rep)
+		body := w.St.Ids.Body[f]
+		if rep.Complete && !putRecord[S](s, w, &body, rep) { return 0, PublishStore }
+	}
+	if rep.Open > 0 { return 0, PublishOpen }
+	var bad u32 = 0
+	if CheckGraph[S](s, w, g, &bad) != RecordOk { return 0, PublishRecord }
+	snap, e := store.PublishGraph[S](s, &w.St, g, head)
+	if e != store.Ok { return 0, PublishStore }
+	for f := u32(0); f < g.FuncCount; f++ {
+		inst := w.St.Ids.Inst[f]
+		if GetMachineTest[S](s, &inst) == TestPending && !SetMachineTest[S](s, &inst, TestPending) { return snap, PublishStore }
+	}
+	return snap, PublishOk
+}
+
+// Compile lowers `g` for a profile. Static refuses a graph with an open refinement in `rep`,
+// the report of VerifyGraph. Checked accepts it. In both profiles each check stays in the
+// code as OpAssert, so an unproven condition never becomes a silent OpAssume.
+func Compile(g const *highmir.Graph, m *ir.Module, lw *highmir.Lowering, profile u8, rep const *Report, name string) bool {
+	if profile == Static && (!rep.Complete || rep.Open > 0 || rep.Total == 0) && hasRefinement(g) { return false }
+	if profile != Static && profile != Checked { return false }
+	if !highmir.Lower(g, m, lw, name) { return false }
+	for i := u32(0); i < m.InstCount; i++ {
+		if m.Insts[i].Op == ir.OpAssume { return false }
+	}
+	return true
+}
+
+func hasRefinement(g const *highmir.Graph) bool {
+	for i := u32(0); i < g.TypeCount; i++ {
+		if g.Types[i].Kind == highmir.TKRefined { return true }
+	}
+	return false
+}

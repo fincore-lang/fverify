@@ -1,0 +1,184 @@
+package highverify_test with Globals
+
+// Stages A3 and A3.1. The common test with SQLite is in host/common.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var g highmir.Graph
+var p highmir.Parser
+var w highverify.Work
+var rep highverify.Report
+var mem store.Memory
+var m ir.Module
+var lw highmir.Lowering
+var ssa ir.SSAWork
+var it highmir.Interp
+var chk highmir.Check
+
+const Budget u32 = 20000
+
+// prove verifies function `name` of `text` with a new store.
+func prove(t *testing.T, text string, name string, budget u32) u32 {
+	mem.Init()
+	if !highmir.Parse(const []byte(text), &g, &p) || !highmir.Validate(&g, &chk) { t.Error(text); return 0 }
+	if _, e := store.PublishGraph[store.Memory](&mem, &w.St, &g, const []byte("t")); e != store.Ok { t.Error("publish") }
+	f, _ := g.FindFunc(const []byte(name))
+	if !highverify.VerifyOne[store.Memory](&mem, &w, &g, f, budget, &rep) { t.Error("obligations") }
+	return f
+}
+
+// expect checks the kind, status and reason of obligation `k`.
+func expect(t *testing.T, k u32, kind u8, status u8, why u8, what string) {
+	if k >= rep.Count || rep.Kinds[k] != kind || rep.Results[k].Status != status || rep.Results[k].Why != why { t.Error(what) }
+}
+
+func TestIndexProvenByContract(t *testing.T) {
+	_ = prove(t, "func @at(%0: u8, %1: {u8 | ult(self, %0)}) -> u8 {\n  %2: {u8 | ult(self, %0)} = refine %1\n  %3: {u8 | ne(%0, 0)} = refine %2\n  ret %3\n}\n", "at", Budget)
+	if rep.Total != 2 || rep.Proven != 2 || rep.Solved != 2 { t.Error("two obligations, both proven") }
+	expect(t, 0, highverify.ObRefine, highverify.Proven, 0, "i < n from the contract")
+	expect(t, 1, highverify.ObRefine, highverify.Proven, 0, "i < n gives n != 0")
+}
+
+func TestIndexProvenByBranchAndDisprovedOutside(t *testing.T) {
+	text := "func @at(%0: u8, %1: u8) -> u8 {\n" +
+		"  %2: bool = ult %1, %0\n" +
+		"  %3: u8 = if %2 {\n" +
+		"    %4: {u8 | ult(self, %0)} = refine %1\n" +
+		"    yield %4\n" +
+		"  } else {\n" +
+		"    %5: bool = eq %1, %0\n" +
+		"    %6: u8 = if %5 {\n" +
+		"      %7: {u8 | ult(self, %0)} = refine %1\n" +
+		"      yield %7\n" +
+		"    } else {\n" +
+		"      yield %0\n" +
+		"    }\n" +
+		"    yield %6\n" +
+		"  }\n" +
+		"  ret %3\n" +
+		"}\n"
+	f := prove(t, text, "at", Budget)
+	expect(t, 0, highverify.ObRefine, highverify.Proven, 0, "inside the branch")
+	expect(t, 1, highverify.ObRefine, highverify.Disproved, 0, "outside the branch")
+	r := rep.Results[1]
+	if r.ArgN != 2 || r.Args[0] != r.Args[1] { t.Error("the counterexample must be i == n") }
+	args := [2]u64{u64(r.Args[0]), u64(r.Args[1])}
+	out := it.Run(&g, f, args[:], 1000)
+	if out.Status != highmir.RunTrap || out.Trap != highmir.TrapRefine { t.Error("the counterexample must fail in the interpreter") }
+	if rep.Open != 1 || rep.OpenKind != highverify.ObRefine { t.Error("the report must name the open refinement") }
+}
+
+func TestArgumentResultAndIfObligations(t *testing.T) {
+	callee := "func @low(%0: u8, %1: {u8 | ule(self, %0)}) -> {u8 | ule(self, %0)} {\n  ret %1\n}\n"
+	// The second argument depends on the first one.
+	var b [1024]byte
+	n := join(b[:], callee, "func @f(%0: u8) -> {u8 | ule(self, 9)} {\n  %1: u8 = const 9\n  %2: bool = ule %0, %1\n  %3: {u8 | ule(self, 9)} = if %2 {\n    yield %0\n  } else {\n    yield %1\n  }\n  %4: u8 = call @low(%1, %3)\n  ret %4\n}\n")
+	_ = prove(t, string(b[:n]), "f", Budget)
+	expect(t, 0, highverify.ObYield, highverify.Proven, 0, "result of if")
+	expect(t, 1, highverify.ObParam, highverify.Proven, 0, "argument")
+	expect(t, 2, highverify.ObResult, highverify.Proven, 0, "result from the contract of the callee")
+	n = join(b[:], callee, "func @f(%0: u8) -> u8 {\n  %1: u8 = const 9\n  %2: u8 = call @low(%1, %0)\n  ret %2\n}\n")
+	_ = prove(t, string(b[:n]), "f", Budget)
+	expect(t, 0, highverify.ObParam, highverify.Disproved, 0, "bad argument")
+	if rep.Results[0].Args[0] <= 9 { t.Error("the counterexample must be above 9") }
+	_ = prove(t, "func @f(%0: u8) -> {u8 | ult(self, 8)} {\n  ret %0\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObResult, highverify.Disproved, 0, "bad result")
+	_ = prove(t, "func @f(%0: u8, %1: bool) -> u8 {\n  %2: {u8 | ult(self, 8)} = if %1 {\n    %3: u8 = const 7\n    yield %3\n  } else {\n    yield %0\n  }\n  ret %2\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObYield, highverify.Disproved, 0, "bad result of if")
+	if rep.Results[0].Args[1] != 0 { t.Error("only the second branch fails") }
+}
+
+func join(dst []byte, a string, b string) usize {
+	var n usize = 0
+	ir.BufAppendStr(dst, &n, a)
+	ir.BufAppendStr(dst, &n, b)
+	return n
+}
+
+// All 8 bits count: each condition holds for small numbers and fails near 255.
+func TestArithmeticIsEightBitsWide(t *testing.T) {
+	_ = prove(t, "func @f(%0: u8) -> u8 {\n  %1: u8 = const 1\n  %2: u8 = add.wrap %0, %1\n  %3: {u8 | ult(%0, self)} = refine %2\n  ret %3\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObRefine, highverify.Disproved, 0, "x < x + 1")
+	if rep.Results[0].Args[0] != 255 { t.Error("255 is the only counterexample") }
+	_ = prove(t, "func @f(%0: u8) -> u8 {\n  %1: u8 = const 1\n  %2: u8 = add.trap %0, %1\n  %3: {u8 | ult(%0, self)} = refine %2\n  ret %3\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObOverflow, highverify.Disproved, 0, "x + 1 can overflow")
+	expect(t, 1, highverify.ObRefine, highverify.Proven, 0, "after the check x < x + 1")
+	if rep.Open != 0 { t.Error("an overflow check is not a refinement") }
+	_ = prove(t, "func @f(%0: {u8 | ule(self, 15)}, %1: {u8 | ule(self, 17)}) -> u8 {\n  %2: u8 = mul.trap %0, %1\n  %3: u8 = sub.trap %2, %0\n  ret %3\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObOverflow, highverify.Proven, 0, "15 * 17 = 255")
+	expect(t, 1, highverify.ObOverflow, highverify.Disproved, 0, "a * 0 - a")
+	_ = prove(t, "func @f(%0: {u8 | ule(self, 16)}, %1: {u8 | ule(self, 16)}) -> u8 {\n  %2: u8 = mul.trap %0, %1\n  ret %2\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObOverflow, highverify.Disproved, 0, "16 * 16 = 256")
+}
+
+// Every obligation of every sample: a proof must agree with the interpreter on all inputs.
+func TestDecisionsAgreeWithTheInterpreter(t *testing.T) {
+	proven := 0
+	disproved := 0
+	for i := u32(0); i < samples.Count; i++ {
+		s := samples.Get(i)
+		f := prove(t, s.Text, s.Name, Budget)
+		// Which obligations fail for some input?
+		traps := false
+		for a := u32(0); a <= s.LimA; a++ {
+			for b := u32(0); b <= s.LimB; b += 3 {
+				args := [2]u64{u64(a), u64(b)}
+				r := it.Run(&g, f, args[:s.Params], 10000)
+				if r.Status == highmir.RunTrap && !(r.Trap == highmir.TrapParam && r.Site == 0) { traps = true }
+			}
+		}
+		open := false
+		for k := u32(0); k < rep.Count; k++ {
+			if rep.Results[k].Status == highverify.Proven { proven++ } else { open = true }
+			if rep.Results[k].Status == highverify.Disproved { disproved++ }
+		}
+		if traps && !open { t.Error("everything is proven, but the sample fails"); t.Error(s.Name) }
+	}
+	if proven < 8 || disproved < 6 { t.Error("the samples must give proofs and counterexamples") }
+}
+
+func TestUnknownHasAReason(t *testing.T) {
+	// a * b == b * a needs a long proof. The small budget ends first.
+	hard := "func @f(%0: u8, %1: u8) -> u8 {\n  %2: u8 = mul.wrap %0, %1\n  %3: u8 = mul.wrap %1, %0\n  %4: {u8 | eq(self, %3)} = refine %2\n  ret %4\n}\n"
+	_ = prove(t, hard, "f", 50)
+	expect(t, 0, highverify.ObRefine, highverify.Unknown, highverify.WhyBudget, "budget")
+	if rep.Open != 1 { t.Error("an unknown refinement is open") }
+
+	// The contract of @id says nothing about its result. The body returns the argument, so
+	// the candidate of the solver does not fail.
+	_ = prove(t, "func @id(%0: u8) -> u8 {\n  ret %0\n}\nfunc @f(%0: {u8 | ult(self, 8)}) -> {u8 | ult(self, 8)} {\n  %1: u8 = call @id(%0)\n  ret %1\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObResult, highverify.Unknown, highverify.WhyAbstract, "weak contract")
+	// The same for a value from an array.
+	_ = prove(t, "func @f() -> {u8 | ult(self, 8)} {\n  %0: [2]u8 = alloc\n  %1: u8 = const 1\n  %2: u8 = read %0[%1]\n  ret %2\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObBounds, highverify.Proven, 0, "index")
+	expect(t, 1, highverify.ObResult, highverify.Unknown, highverify.WhyAbstract, "array content")
+}
+
+func TestUnprovenConditionIsNeverAssumed(t *testing.T) {
+	_ = prove(t, "func @f(%0: u8) -> {u8 | ult(self, 8)} {\n  ret %0\n}\n", "f", Budget)
+	if highverify.Compile(&g, &m, &lw, highverify.Static, &rep, "x") { t.Error("the static profile must refuse an open refinement") }
+	if !highverify.Compile(&g, &m, &lw, highverify.Checked, &rep, "x") { t.Error("the checked profile must accept it") }
+	asserts := 0
+	for i := u32(0); i < m.InstCount; i++ {
+		if m.Insts[i].Op == ir.OpAssume { t.Error("no OpAssume") }
+		if m.Insts[i].Op == ir.OpAssert && (m.Insts[i].ProofFlags&ir.PFDischarged) == 0 { asserts++ }
+	}
+	vr, _ := ir.ValidateModuleStrict(&m, &ssa)
+	if asserts != 1 || !vr.OK { t.Error("the check must stay in the code") }
+	_, e := highverify.PublishVerified[store.Memory](&mem, &w, &g, const []byte("main"), Budget, &rep)
+	if e != highverify.PublishOpen || rep.Disproved != 1 { t.Error("an open refinement must not be published") }
+	if _, ok := mem.GetHead(const []byte("main")); ok { t.Error("the head must not exist") }
+	// The fact after a failed check does not prove the check itself, nor an earlier one.
+	_ = prove(t, "func @f(%0: u8) -> u8 {\n  %1: {u8 | ult(self, 9)} = refine %0\n  %2: {u8 | ult(self, 8)} = refine %0\n  %3: {u8 | ult(self, 9)} = refine %2\n  ret %3\n}\n", "f", Budget)
+	if rep.Results[0].Status != highverify.Disproved || rep.Results[1].Status != highverify.Disproved || rep.Results[1].Args[0] != 8 || rep.Results[2].Status != highverify.Proven { t.Error("order of facts") }
+	// Facts of one branch do not hold in the other branch or without a condition after it.
+	_ = prove(t, "func @f(%0: u8, %1: bool) -> u8 {\n  if %1 {\n    %2: {u8 | ult(self, 8)} = refine %0\n    yield\n  } else {\n    yield\n  }\n  %3: {u8 | or(ult(self, 8), not(%1))} = refine %0\n  %4: {u8 | ult(self, 8)} = refine %0\n  ret %4\n}\n", "f", Budget)
+	if rep.Results[1].Status != highverify.Proven || rep.Results[2].Status != highverify.Disproved || rep.Results[2].Args[1] != 0 { t.Error("facts after a branch") }
+}

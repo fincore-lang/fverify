@@ -1,0 +1,84 @@
+package highverify with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fsolve/cdcl"
+)
+
+var tv VC
+var tc Claim
+var tb Blast
+var ts cdcl.Solver
+
+// value computes a term in ordinary integers, independent of formula.fc.
+func value(op u8, a u32, b u32, c u32) u32 {
+	r := false
+	if op == TUlt { r = a < b }
+	if op == TUle { r = a <= b }
+	if op == TEq { r = a == b }
+	if op == TAddFit { r = a+b <= 255 }
+	if op == TSubFit { r = a >= b }
+	if op == TMulFit { r = a*b <= 255 }
+	if op == TAdd { return (a + b) % 256 }
+	if op == TSub { return (a + 256 - b) % 256 }
+	if op == TMul { return (a * b) % 256 }
+	if op == TAnd { return a & b }
+	if op == TOr { return a | b }
+	if op == TNot { return 1 - a }
+	if op == TIte { if a != 0 { return b } else { return c } }
+	if r { return 1 }
+	return 0
+}
+
+// The clauses of an operation on unknown values must allow the right result and no other.
+func TestClausesOfEveryOperation(t *testing.T) {
+	ops := [13]u8{TUlt, TUle, TEq, TAddFit, TSubFit, TMulFit, TAdd, TSub, TMul, TAnd, TOr, TNot, TIte}
+	none := [1][32]byte{[32]byte{}}
+	var seed u32 = 99
+	for i := usize(0); i < len(ops); i++ {
+		op := ops[i]
+		for round := u32(0); round < 120; round++ {
+			seed = seed*1103515245 + 12345
+			a := (seed >> 8) & 255
+			b := (seed >> 16) & 255
+			c := (seed >> 24) & 255
+			if round%4 == 0 { b = a }
+			if round%7 == 0 { a = 255 }
+			if round%5 == 0 { b = b & 15 }
+			logic := op == TAnd || op == TOr || op == TNot
+			if logic || op == TIte { a = a & 1 }
+			if logic { b = b & 1 }
+			tv.TermCount = 1
+			tv.FactCount = 1
+			tv.Full = false
+			x := tv.term(TVar, logic || op == TIte, 1, 0, 0)
+			y := tv.term(TVar, logic, 2, 0, 0)
+			z := tv.term(TVar, false, 3, 0, 0)
+			var kb u32 = y
+			var kc u32 = 0
+			if op == TNot { kb = 0 }
+			if op == TIte { kc = z }
+			isBool := op == TUlt || op == TUle || op == TEq || op == TAddFit || op == TSubFit || op == TMulFit || logic
+			r := tv.term(op, isBool, x, kb, kc)
+			facts := tv.know(0, tv.same(x, a), 0)
+			facts = tv.know(facts, tv.same(y, b), 0)
+			facts = tv.know(facts, tv.same(z, c), 0)
+			want := value(op, a, b, c)
+			wrong := want ^ 1
+			good := Obligation{Kind: ObRefine, Facts: facts, Goal: tv.same(r, want)}
+			bad := Obligation{Kind: ObRefine, Facts: facts, Goal: tv.same(r, wrong)}
+			if !tc.Build(&tv, &good, none[:]) || !tb.Build(&tv, &good, &tc) || ts.Solve(&tb.F, 5000) != cdcl.Unsat { t.Error("the right result must be forced"); return }
+			if !tc.Build(&tv, &bad, none[:]) || !tb.Build(&tv, &bad, &tc) || ts.Solve(&tb.F, 5000) != cdcl.Sat { t.Error("a wrong result must be refused"); return }
+		}
+	}
+}
+
+// same is `t == k`. For bool it avoids TEq, so that TEq is not tested with itself.
+func (c *VC) same(t u32, k u32) u32 {
+	if c.Terms[t].Bool {
+		if k != 0 { return t }
+		return c.term(TNot, true, t, 0, 0)
+	}
+	n := c.term(TConst, false, k, 0, 0)
+	return c.term(TAnd, true, c.term(TUle, true, t, n, 0), c.term(TUle, true, n, t, 0), 0)
+}

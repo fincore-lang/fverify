@@ -1,0 +1,353 @@
+package common_test with Globals, FFI, FS
+
+// The common test of stages A2 and A3: two implementations of min share a contract, a caller
+// uses only the contract, and its proofs survive a restart and a change of implementation.
+// It is a separate module, because it links SQLite and needs a machine backend.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/host/sqlite"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+const Budget u32 = 20000
+
+const Contract = "func @min(%0: u8, %1: u8) -> {u8 | and(and(ule(self, %0), ule(self, %1)), or(eq(self, %0), eq(self, %1)))} {\n"
+const BodyA = "  %2: bool = ult %0, %1\n  %3: u8 = if %2 {\n    yield %0\n  } else {\n    yield %1\n  }\n  ret %3\n}\n"
+const BodyB = "  %2: bool = ule %0, %1\n  %3: bool = not %2\n  %4: u8 = if %3 {\n    %5: u8 = sub.trap %0, %1\n    %6: u8 = sub.trap %0, %5\n    yield %6\n  } else {\n    yield %0\n  }\n  ret %4\n}\n"
+const BodyMax = "  %2: bool = ult %0, %1\n  %3: u8 = if %2 {\n    yield %1\n  } else {\n    yield %0\n  }\n  ret %3\n}\n"
+
+// caller(x, y) uses three facts of the contract: result <= x, result <= y and, after
+// min(x, 7), result < 8.
+const Caller = "func @caller(%0: u8, %1: u8) -> {u8 | and(ule(self, %0), ule(self, %1))} {\n" +
+	"  %2: u8 = call @min(%0, %1)\n" +
+	"  %3: u8 = const 7\n" +
+	"  %4: u8 = call @min(%2, %3)\n" +
+	"  %5: {u8 | ult(self, 8)} = refine %4\n" +
+	"  %6: u8 = sub.trap %2, %5\n" +
+	"  ret %6\n" +
+	"}\n"
+
+var db sqlite.DB
+var db2 sqlite.DB
+var mem store.Memory
+var w highverify.Work
+var rep highverify.Report
+var rep2 highverify.Report
+var g highmir.Graph
+var g2 highmir.Graph
+var p highmir.Parser
+var chk highmir.Check
+var it highmir.Interp
+var m ir.Module
+var lw highmir.Lowering
+var ssa ir.SSAWork
+var rst riscv64.State
+var rvm riscv64.RV64VM
+var ids highmir.Identity
+var obj [262144]byte
+
+func load(t *testing.T, h *highmir.Graph, body string, withCaller bool) {
+	var b [4096]byte
+	n := usize(0)
+	if withCaller { ir.BufAppendStr(b[:], &n, Caller) }
+	ir.BufAppendStr(b[:], &n, Contract)
+	ir.BufAppendStr(b[:], &n, body)
+	if !highmir.Parse(b[:n], h, &p) || !highmir.Validate(h, &chk) { t.Error("the test graph must be valid") }
+}
+
+func main() const []byte { return const []byte("main") }
+
+// reference is min without High-MIR.
+func reference(a u64, b u64) u64 {
+	if b < a { return b }
+	return a
+}
+
+// allPairs runs function `f` for all 65536 inputs against the reference.
+func allPairs(h *highmir.Graph, f u32) u32 {
+	var bad u32 = 0
+	for a := u64(0); a < 256; a++ {
+		for b := u64(0); b < 256; b++ {
+			args := [2]u64{a, b}
+			r := it.Run(h, f, args[:], 1000)
+			if r.Status != highmir.RunOk || r.Value != reference(a, b) { bad++ }
+		}
+	}
+	return bad
+}
+
+// addSweep adds main() = fold of h*31 + f(a, b) over all pairs, in Low-MIR.
+func addSweep(f u32) {
+	none := [0]u32{}
+	fn := m.AddFunc("main", none[:], ir.TyI64)
+	m.EntryFunc = i32(fn)
+	b0 := m.AddBlock(fn, ir.HintNone)
+	loop := m.AddBlock(fn, ir.HintLoopHeader)
+	body := m.AddBlock(fn, ir.HintNone)
+	exit := m.AddBlock(fn, ir.HintLoopExit)
+	pt := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	slotI := m.NewVal(pt)
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: slotI, TypeID: ir.TyI64})
+	slotH := m.NewVal(pt)
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: slotH, TypeID: ir.TyI64})
+	zero := m.EmitConstInt(b0, ir.TyI64, 0)
+	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slotI, B: zero})
+	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slotH, B: zero})
+	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: loop})
+	i := m.NewVal(ir.TyI64)
+	m.Emit(loop, ir.Inst{Op: ir.OpLoad, Dst: i, TypeID: ir.TyI64, A: slotI})
+	end := m.EmitConstInt(loop, ir.TyI64, 65536)
+	m.Emit(loop, ir.Inst{Op: ir.OpCondBr, A: m.EmitCmp(loop, ir.CmpSLt, i, end), B: body, C: exit})
+	k8 := m.EmitConstInt(body, ir.TyI64, 8)
+	hi := m.EmitBin(body, ir.BinLShr, ir.TyI64, i, k8)
+	a := m.NewVal(ir.TyU8)
+	m.Emit(body, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: a, TypeID: ir.TyU8, A: hi})
+	b := m.NewVal(ir.TyU8)
+	m.Emit(body, ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: b, TypeID: ir.TyU8, A: i})
+	args := [2]u32{a, b}
+	r := m.EmitCall(body, f, args[:], ir.TyU8)
+	wide := m.NewVal(ir.TyI64)
+	m.Emit(body, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: wide, TypeID: ir.TyI64, A: r})
+	h := m.NewVal(ir.TyI64)
+	m.Emit(body, ir.Inst{Op: ir.OpLoad, Dst: h, TypeID: ir.TyI64, A: slotH})
+	h31 := m.EmitBin(body, ir.BinMul, ir.TyI64, h, m.EmitConstInt(body, ir.TyI64, 31))
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slotH, B: m.EmitBin(body, ir.BinAdd, ir.TyI64, h31, wide)})
+	m.Emit(body, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slotI, B: m.EmitBin(body, ir.BinAdd, ir.TyI64, i, m.EmitConstInt(body, ir.TyI64, 1))})
+	m.Emit(body, ir.Inst{Op: ir.OpBr, A: loop})
+	last := m.NewVal(ir.TyI64)
+	m.Emit(exit, ir.Inst{Op: ir.OpLoad, Dst: last, TypeID: ir.TyI64, A: slotH})
+	m.EmitRet(exit, last)
+}
+
+// machineTest compares the RV64 code of `f` with the interpreter for all 65536 inputs.
+func machineTest(h *highmir.Graph, f u32) bool {
+	if !highverify.Compile(h, &m, &lw, highverify.Static, &rep, "common") { return false }
+	addSweep(f)
+	vr, _ := ir.ValidateModuleStrict(&m, &ssa)
+	if !vr.OK || !riscv64.CompileModule(&m, &rst) { return false }
+	code, done := rvm.ExecStart(&rst, 200000000)
+	var want u64 = 0
+	for a := u64(0); a < 256; a++ {
+		for b := u64(0); b < 256; b++ {
+			args := [2]u64{a, b}
+			want = want*31 + it.Run(h, f, args[:], 1000).Value
+		}
+	}
+	return done && u64(code) == want
+}
+
+// certOf copies the certificate of proof `id` to obj and returns its range.
+func certOf(id const *[32]byte) (usize, usize) with FFI {
+	n, _ := db.GetObject(id, store.KindProof, obj[:])
+	a, b, _ := highmir.ProofCertificate(obj[:n])
+	return a, b
+}
+
+func TestProofOfCallerSurvivesNewImplementation(t *testing.T, fs FS) with FFI {
+	var dirBuf [256]byte
+	dir, err := fs.MkdirTemp("fverify-", dirBuf[:])
+	if err != nil { t.Error("temp dir"); return }
+	var pathBuf [300]byte
+	path := pathBuf[:formatTo(pathBuf[:], "%s/a.db", dir)]
+	if !db.Open(path) { t.Error("open"); return }
+
+	// 1. Version A: caller is function 0, min is function 1.
+	load(t, &g, BodyA, true)
+	if allPairs(&g, 1) != 0 { t.Error("min A differs from the reference") }
+	snapA, e := highverify.PublishVerified[sqlite.DB](&db, &w, &g, main(), Budget, &rep)
+	if e != highverify.PublishOk || rep.Reused != 0 || rep.Solved != rep.Total || rep.Open != 0 { t.Error("version A must be proven from nothing"); return }
+	if !ids.Compute(&g) { t.Error("ids") }
+	specMin := ids.Spec[1]
+	bodyCaller := ids.Body[0]
+	bodyMinA := ids.Body[1]
+	instCallerA := ids.Inst[0]
+	if !highverify.VerifyOne[sqlite.DB](&db, &w, &g, 0, Budget, &rep) || rep.Solved != 0 { t.Error("the second run must find all proofs") }
+	callerCount := rep.Count
+	var callerProofs [8][32]byte
+	for k := u32(0); k < callerCount && k < 8; k++ { callerProofs[k] = rep.Results[k].Proof }
+	if callerCount != 3 { t.Error("caller has a refinement, an overflow check and a result") }
+	_ = highverify.VerifyGraph[sqlite.DB](&db, &w, &g, Budget, &rep)
+	if !machineTest(&g, 0) || !highverify.SetMachineTest[sqlite.DB](&db, &instCallerA, highverify.TestPassed) { t.Error("machine code of version A") }
+	db.Close()
+
+	// 2. Restart. Version B has the same contract and another body.
+	if !db.Open(path) { t.Error("open again"); return }
+	var bad u32 = 0
+	if highverify.CheckHead[sqlite.DB](&db, &w, main(), &bad) != highverify.RecordOk { t.Error("version A must be verified after the restart") }
+	load(t, &g2, BodyB, true)
+	if allPairs(&g2, 1) != 0 { t.Error("min B differs from the reference") }
+	snapB, e2 := highverify.PublishVerified[sqlite.DB](&db, &w, &g2, main(), Budget, &rep)
+	if e2 != highverify.PublishOk || snapB == snapA { t.Error("version B must be proven"); return }
+	if rep.Reused != callerCount || rep.Solved != rep.Total-callerCount { t.Error("only the obligations of min may run the solver") }
+	if !ids.Compute(&g2) { t.Error("ids") }
+	if !highmir.SameId(&ids.Spec[1], &specMin) || highmir.SameId(&ids.Body[1], &bodyMinA) { t.Error("min: same contract, new body") }
+	if !highmir.SameId(&ids.Body[0], &bodyCaller) || highmir.SameId(&ids.Inst[0], &instCallerA) { t.Error("caller: same body, new instance") }
+	instCallerB := ids.Inst[0]
+	if !highverify.VerifyOne[sqlite.DB](&db, &w, &g2, 0, Budget, &rep2) { t.Error("caller") }
+	for k := u32(0); k < callerCount && k < 8; k++ {
+		if !rep2.Results[k].Reused || !highmir.SameId(&rep2.Results[k].Proof, &callerProofs[k]) { t.Error("the caller must keep its proof") }
+	}
+
+	// 3. The machine test of the caller counts only for the old instance.
+	if highverify.GetMachineTest[sqlite.DB](&db, &instCallerA) != highverify.TestPassed { t.Error("the old result must stay") }
+	if highverify.GetMachineTest[sqlite.DB](&db, &instCallerB) != highverify.TestPending { t.Error("the new instance must wait for a machine test") }
+	_ = highverify.VerifyGraph[sqlite.DB](&db, &w, &g2, Budget, &rep)
+	if !machineTest(&g2, 0) || !highverify.SetMachineTest[sqlite.DB](&db, &instCallerB, highverify.TestPassed) || highverify.GetMachineTest[sqlite.DB](&db, &instCallerB) != highverify.TestPassed { t.Error("machine code of version B") }
+
+	// 4. A clean run in an empty store decides the same.
+	_ = highverify.VerifyGraph[sqlite.DB](&db, &w, &g2, Budget, &rep)
+	if rep.Solved != 0 || rep.Reused != rep.Total { t.Error("everything must come from the store") }
+	total := rep.Total
+	for f := u32(0); f < g2.FuncCount; f++ {
+		mem.Init()
+		if _, e3 := store.PublishGraph[store.Memory](&mem, &w.St, &g2, main()); e3 != store.Ok { t.Error("clean store") }
+		if !highverify.VerifyOne[store.Memory](&mem, &w, &g2, f, Budget, &rep2) || rep2.Reused != 0 { t.Error("clean run") }
+		if !highverify.VerifyOne[sqlite.DB](&db, &w, &g2, f, Budget, &rep) || rep.Count != rep2.Count { t.Error("cached run") }
+		for k := u32(0); k < rep.Count; k++ {
+			x := &rep.Results[k]
+			y := &rep2.Results[k]
+			if x.Status != y.Status || !highmir.SameId(&x.Claim, &y.Claim) || !highmir.SameId(&x.Proof, &y.Proof) { t.Error("the cached and the clean result differ") }
+		}
+		total -= rep.Count
+	}
+	if total != 0 { t.Error("the comparison must cover every obligation") }
+	db.Close()
+	_ = fs.RemoveAll(dir)
+}
+
+func TestCertificatesOfBothImplementations(t *testing.T) with FFI {
+	if !db.Open(const []byte(":memory:")) { t.Error("open"); return }
+	bodies := [2]string{BodyA, BodyB}
+	for i := usize(0); i < 2; i++ {
+		load(t, &g, bodies[i], false)
+		if _, e := highverify.PublishVerified[sqlite.DB](&db, &w, &g, main(), Budget, &rep); e != highverify.PublishOk { t.Error("min must be proven") }
+		for k := u32(0); k < rep.Count; k++ {
+			a, b := certOf(&rep.Results[k].Proof)
+			if b <= a || !highverify.CheckCertificate(&w, &g, 0, k, obj[a:b]) { t.Error("the stored certificate must pass the separate check") }
+		}
+	}
+	db.Close()
+}
+
+func TestMaxIsRejectedWithCounterexample(t *testing.T) with FFI {
+	if !db.Open(const []byte(":memory:")) { t.Error("open"); return }
+	load(t, &g, BodyA, true)
+	good, e := highverify.PublishVerified[sqlite.DB](&db, &w, &g, main(), Budget, &rep)
+	if e != highverify.PublishOk { t.Error("min") }
+	load(t, &g2, BodyMax, true)
+	_, e2 := highverify.PublishVerified[sqlite.DB](&db, &w, &g2, main(), Budget, &rep)
+	if e2 != highverify.PublishOpen || rep.Disproved != 1 || rep.OpenFunc != 1 || rep.OpenKind != highverify.ObResult { t.Error("max must be refused for its result") }
+	a := u64(rep.OpenWhat.Args[0])
+	b := u64(rep.OpenWhat.Args[1])
+	args := [2]u64{a, b}
+	out := it.Run(&g2, 1, args[:], 1000)
+	if a == b || out.Status != highmir.RunTrap || out.Trap != highmir.TrapResult { t.Error("the counterexample must fail in the interpreter") }
+	if h, _ := db.GetHead(main()); h != good { t.Error("the published version must not change") }
+	var bad u32 = 0
+	if highverify.CheckHead[sqlite.DB](&db, &w, main(), &bad) != highverify.RecordOk { t.Error("the published version must stay verified") }
+	if highverify.CheckGraph[sqlite.DB](&db, &w, &g2, &bad) != highverify.RecordOpen || bad != 1 { t.Error("the draft is not verified") }
+	db.Close()
+}
+
+func TestCertificateOfAnotherFormulaIsRejected(t *testing.T) with FFI {
+	if !db.Open(const []byte(":memory:")) { t.Error("open"); return }
+	load(t, &g, BodyA, true)
+	if _, e := highverify.PublishVerified[sqlite.DB](&db, &w, &g, main(), Budget, &rep); e != highverify.PublishOk { t.Error("publish") }
+	if !highverify.VerifyOne[sqlite.DB](&db, &w, &g, 0, Budget, &rep) { t.Error("caller") }
+	p0 := rep.Results[0].Proof
+	p2 := rep.Results[2].Proof
+	a, b := certOf(&p0)
+	if !highverify.CheckCertificate(&w, &g, 0, 0, obj[a:b]) { t.Error("own obligation") }
+	if highverify.CheckCertificate(&w, &g, 0, 2, obj[a:b]) { t.Error("another obligation of the same function") }
+	a, b = certOf(&p2)
+	if !highverify.CheckCertificate(&w, &g, 0, 2, obj[a:b]) || highverify.CheckCertificate(&w, &g, 1, 0, obj[a:b]) { t.Error("an obligation of another function") }
+	// The certificate of a true formula does not prove a false one.
+	load(t, &g2, BodyMax, true)
+	if !highverify.VerifyOne[sqlite.DB](&db, &w, &g, 1, Budget, &rep) { t.Error("min") }
+	pm := rep.Results[0].Proof
+	a, b = certOf(&pm)
+	if highverify.CheckCertificate(&w, &g2, 1, 0, obj[a:b]) { t.Error("max with the certificate of min") }
+
+	// A stored proof object with the right claim and a foreign certificate is not used.
+	mem.Init()
+	if _, e := store.PublishGraph[store.Memory](&mem, &w.St, &g, main()); e != store.Ok { t.Error("memory") }
+	if !ids.Compute(&g) { t.Error("ids") }
+	var claim [65536]byte
+	n, _ := db.GetObject(&pm, store.KindProof, obj[:])
+	cl := claimOf(obj[:n], claim[:])
+	var cert [65536]byte
+	x, y := certOf(&p0)
+	cn := usize(0)
+	for i := x; i < y; i++ { cert[cn] = obj[i]; cn++ }
+	var none [0][32]byte
+	fake := highmir.Proof{Logic: const []byte(highverify.Logic), Subject: ids.Body[1], Claim: claim[:cl], Assumptions: none[:], Certificate: cert[:cn]}
+	var fid [32]byte
+	if store.PutProof[store.Memory](&mem, &w.St, fake, &fid) != store.Ok { t.Error("fake proof") }
+	if !highverify.VerifyOne[store.Memory](&mem, &w, &g, 1, Budget, &rep) || rep.BadCerts != 1 || rep.Reused != 0 || rep.Solved == 0 || rep.Open != 0 || highmir.SameId(&rep.Results[0].Proof, &fid) { t.Error("the foreign certificate must be refused and the obligation solved") }
+	db.Close()
+}
+
+// claimOf copies the claim of proof bytes: header, logic, subject, claim.
+func claimOf(proof const []byte, dst []byte) usize {
+	pos := len(const []byte(highmir.ProofHeader))
+	pos += 4 + len(const []byte(highverify.Logic)) + 32
+	n := usize(proof[pos]) | usize(proof[pos+1])<<8
+	for i := usize(0); i < n && i < len(dst); i++ { dst[i] = proof[pos+4+i] }
+	return n
+}
+
+func TestDeletedOrWeakerObligationIsRejected(t *testing.T) with FFI {
+	if !db.Open(const []byte(":memory:")) { t.Error("open"); return }
+	load(t, &g, BodyA, true)
+	if _, e := highverify.PublishVerified[sqlite.DB](&db, &w, &g, main(), Budget, &rep); e != highverify.PublishOk { t.Error("publish") }
+	if !ids.Compute(&g) { t.Error("ids") }
+	body := ids.Body[0]
+	logic := const []byte(highverify.Logic)
+	var rec [1024]byte
+	n, ok := db.GetDerived(&body, store.DerivedCertificate, logic, highverify.RecordVersion, rec[:])
+	if !ok || n != 3*65 { t.Error("record") }
+	var bad u32 = 99
+	put := func(b const []byte) u8 {
+		if store.PutDerived[sqlite.DB](&db, &body, store.DerivedCertificate, logic, highverify.RecordVersion, b) != store.Ok { return 255 }
+		return highverify.CheckHead[sqlite.DB](&db, &w, main(), &bad)
+	}
+	if put(rec[:2*65]) != highverify.RecordCount || bad != 0 { t.Error("a deleted obligation") }
+	if put(rec[:0]) != highverify.RecordCount { t.Error("no obligations at all") }
+
+	// A weaker contract of the caller is proven as well. Its claim does not fit.
+	weak := "func @caller(%0: u8, %1: u8) -> {u8 | ule(self, %0)} {\n  %2: u8 = call @min(%0, %1)\n  ret %2\n}\n"
+	var text [2048]byte
+	k := usize(0)
+	ir.BufAppendStr(text[:], &k, weak)
+	ir.BufAppendStr(text[:], &k, Contract)
+	ir.BufAppendStr(text[:], &k, BodyA)
+	if !highmir.Parse(text[:k], &g2, &p) { t.Error("parse") }
+	if _, e := highverify.PublishVerified[sqlite.DB](&db, &w, &g2, const []byte("weak"), Budget, &rep); e != highverify.PublishOk { t.Error("weak") }
+	if !ids.Compute(&g2) { t.Error("ids") }
+	var other [1024]byte
+	_, _ = db.GetDerived(&ids.Body[0], store.DerivedCertificate, logic, highverify.RecordVersion, other[:])
+	var mixed [195]byte
+	for i := usize(0); i < 195; i++ { mixed[i] = rec[i] }
+	for i := usize(0); i < 65; i++ { mixed[130+i] = other[i] }
+	if put(mixed[:]) != highverify.RecordClaim { t.Error("a weaker obligation in the place of the real one") }
+
+	// The right claim with a proof of something else, and an obligation marked as open.
+	for i := usize(0); i < 195; i++ { mixed[i] = rec[i] }
+	for i := usize(0); i < 32; i++ { mixed[130+33+i] = other[33+i] }
+	if put(mixed[:]) != highverify.RecordProof { t.Error("a foreign proof") }
+	for i := usize(0); i < 195; i++ { mixed[i] = rec[i] }
+	mixed[130] = highverify.Unknown
+	if put(mixed[:]) != highverify.RecordOpen { t.Error("an open refinement") }
+	if put(rec[:n]) != highverify.RecordOk { t.Error("the real record") }
+
+	// A graph that was published without verification has no record.
+	load(t, &g2, BodyB, true)
+	if _, e := store.PublishGraph[sqlite.DB](&db, &w.St, &g2, const []byte("raw")); e != store.Ok { t.Error("raw") }
+	if highverify.CheckHead[sqlite.DB](&db, &w, const []byte("raw"), &bad) != highverify.RecordMissing || bad != 1 { t.Error("no record") }
+	db.Close()
+}

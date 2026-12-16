@@ -1,0 +1,269 @@
+// From an obligation to canonical bytes and to a propositional formula (`formula.fc`).
+//
+// Trusted part: Generate, Claim and Blast define what a certificate means. The solver is not
+// trusted. The checker of certificates builds the formula itself from the graph, so a
+// certificate cannot bring its own formula.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fsolve/cnf"
+)
+
+const (
+	// Logic is part of every proof. Change it when the meaning of an obligation, its bytes or
+	// the translation to clauses changes; old proofs are then not found.
+	Logic = "fverify.high.bv8.rup.1"
+
+	ClaimHeader = "fverify.claim.1\x00"
+	MaxClaim    usize = 65536
+)
+
+// Claim is the canonical form of an obligation:
+//   header, kind, place, sub, target width (8), used specs, facts, goal, terms
+// Terms are numbered in the order of their first use, so the numbers of the generator do not
+// matter. Facts are listed from the newest to the oldest.
+type Claim struct {
+	Buf     [MaxClaim]byte
+	Len     usize
+	Full    bool
+	number  [MaxTerms]u32 // term -> number+1
+	order   [MaxTerms]u32
+	count   u32
+	stack   [MaxTerms]u32
+	Specs   [highmir.MaxFuncs][32]byte // specs of the used callees, each once
+	SpecCnt usize
+}
+
+func (c *Claim) u8(v u8) {
+	if c.Len >= MaxClaim { c.Full = true; return }
+	c.Buf[c.Len] = v
+	c.Len++
+}
+
+func (c *Claim) u32(v u32) {
+	for i := u32(0); i < 4; i++ { c.u8(u8(v >> (i * 8))) }
+}
+
+func (c const *Claim) Bytes() const []byte { return c.Buf[:c.Len] }
+
+// visit numbers `root` and everything below it, operands first.
+func (c *Claim) visit(v const *VC, root u32) {
+	if c.number[root] != 0 { return }
+	top := usize(1)
+	c.stack[0] = root
+	for step := usize(0); step < MaxTerms*8 && top > 0; step++ {
+		t := c.stack[top-1]
+		if c.number[t] != 0 { top--; continue }
+		x := v.Terms[t]
+		kids := [3]u32{0, 0, 0}
+		if x.Op != TVar && x.Op != TConst { kids[0] = x.A; kids[1] = x.B; kids[2] = x.C }
+		ready := true
+		for k := usize(3); k > 0; k-- {
+			kid := kids[k-1]
+			if kid != 0 && c.number[kid] == 0 {
+				if top >= MaxTerms { c.Full = true; return }
+				c.stack[top] = kid
+				top++
+				ready = false
+			}
+		}
+		if ready {
+			c.order[c.count] = t
+			c.count++
+			c.number[t] = c.count
+			top--
+		}
+	}
+	if top > 0 { c.Full = true }
+}
+
+func (c *Claim) addSpec(id const *[32]byte) u32 {
+	for i := usize(0); i < c.SpecCnt; i++ {
+		if highmir.SameId(&c.Specs[i], id) { return u32(i) }
+	}
+	if c.SpecCnt >= highmir.MaxFuncs { c.Full = true; return 0 }
+	c.Specs[c.SpecCnt] = *id
+	c.SpecCnt++
+	return u32(c.SpecCnt - 1)
+}
+
+// Build writes the canonical form of `ob`. `specs` are the spec IDs of all functions.
+func (c *Claim) Build(v const *VC, ob const *Obligation, specs const [][32]byte) bool {
+	c.Len = 0
+	c.Full = false
+	c.count = 0
+	c.SpecCnt = 0
+	for i := u32(0); i < v.TermCount; i++ { c.number[i] = 0 }
+	h := const []byte(ClaimHeader)
+	for i := usize(0); i < len(h); i++ { c.u8(h[i]) }
+	c.u8(ob.Kind)
+	c.u32(ob.Place)
+	c.u32(ob.Sub)
+	c.u8(8)
+	if ob.Uses != 0 { _ = c.addSpec(&specs[ob.Uses-1]) }
+	var facts u32 = 0
+	at := ob.Facts
+	for step := usize(0); step < MaxFacts && at != 0; step++ {
+		x := v.Facts[at]
+		if x.Source != 0 { _ = c.addSpec(&specs[x.Source-1]) }
+		c.visit(v, x.Term)
+		facts++
+		at = x.Next
+	}
+	c.visit(v, ob.Goal)
+	c.u32(u32(c.SpecCnt))
+	for i := usize(0); i < c.SpecCnt; i++ {
+		for k := usize(0); k < 32; k++ { c.u8(c.Specs[i][k]) }
+	}
+	c.u32(facts)
+	at = ob.Facts
+	for step := usize(0); step < MaxFacts && at != 0; step++ {
+		c.u32(c.number[v.Facts[at].Term])
+		at = v.Facts[at].Next
+	}
+	c.u32(c.number[ob.Goal])
+	c.u32(c.count)
+	for i := u32(0); i < c.count && !c.Full; i++ {
+		x := v.Terms[c.order[i]]
+		c.u8(x.Op)
+		if x.Bool { c.u8(1) } else { c.u8(8) }
+		if x.Op == TVar || x.Op == TConst {
+			c.u32(x.A)
+		} else {
+			c.u32(c.number[x.A])
+			if x.B != 0 { c.u32(c.number[x.B]) }
+			if x.C != 0 { c.u32(c.number[x.C]) }
+		}
+	}
+	return !c.Full
+}
+
+// Blast translates an obligation to clauses: the facts and the negated goal. The obligation
+// holds exactly when the formula has no solution.
+type Blast struct {
+	F    cnf.Formula
+	bits [MaxTerms][8]u32 // literals; a bool uses bits[t][0]
+	one  u32              // a literal that is always true
+}
+
+func (b *Blast) zero() u32 { return cnf.Not(b.one) }
+
+func (b *Blast) and2(x u32, y u32) u32 {
+	if x == b.one || x == y { return y }
+	if y == b.one { return x }
+	if x == b.zero() || y == b.zero() || x == cnf.Not(y) { return b.zero() }
+	r := cnf.Pos(b.F.NewVar())
+	b.F.Add2(cnf.Not(r), x)
+	b.F.Add2(cnf.Not(r), y)
+	b.F.Add3(r, cnf.Not(x), cnf.Not(y))
+	return r
+}
+
+func (b *Blast) or2(x u32, y u32) u32 { return cnf.Not(b.and2(cnf.Not(x), cnf.Not(y))) }
+
+func (b *Blast) xor2(x u32, y u32) u32 {
+	if x == b.one { return cnf.Not(y) }
+	if y == b.one { return cnf.Not(x) }
+	if x == b.zero() { return y }
+	if y == b.zero() { return x }
+	if x == y { return b.zero() }
+	if x == cnf.Not(y) { return b.one }
+	r := cnf.Pos(b.F.NewVar())
+	b.F.Add3(cnf.Not(r), x, y)
+	b.F.Add3(cnf.Not(r), cnf.Not(x), cnf.Not(y))
+	b.F.Add3(r, cnf.Not(x), y)
+	b.F.Add3(r, x, cnf.Not(y))
+	return r
+}
+
+// sum returns x + y + carry and the carry out of the last bit.
+func (b *Blast) sum(x const *[8]u32, y const *[8]u32, carry u32) ([8]u32, u32) {
+	var r [8]u32
+	for i := usize(0); i < 8; i++ {
+		half := b.xor2(x[i], y[i])
+		r[i] = b.xor2(half, carry)
+		carry = b.or2(b.and2(x[i], y[i]), b.and2(half, carry))
+	}
+	return r, carry
+}
+
+// geq is x >= y: the carry of x + ~y + 1.
+func (b *Blast) geq(x const *[8]u32, y const *[8]u32) u32 {
+	var ge u32 = b.one
+	for i := usize(0); i < 8; i++ {
+		ny := cnf.Not(y[i])
+		ge = b.or2(b.and2(x[i], ny), b.and2(b.or2(x[i], ny), ge))
+	}
+	return ge
+}
+
+// product returns the low byte and whether the high byte is zero.
+func (b *Blast) product(x const *[8]u32, y const *[8]u32) ([8]u32, u32) {
+	var acc [8]u32
+	for i := usize(0); i < 8; i++ { acc[i] = b.zero() }
+	fits := b.one
+	for k := usize(0); k < 8; k++ {
+		var row [8]u32
+		for i := usize(0); i < 8; i++ {
+			if i >= k { row[i] = b.and2(x[i-k], y[k]) } else { row[i] = b.zero() }
+		}
+		for i := 8 - k; i < 8; i++ { fits = b.and2(fits, cnf.Not(b.and2(x[i], y[k]))) }
+		s, carry := b.sum(&acc, &row, b.zero())
+		acc = s
+		fits = b.and2(fits, cnf.Not(carry))
+	}
+	return acc, fits
+}
+
+func (b *Blast) translate(v const *VC, t u32) {
+	x := v.Terms[t]
+	n := usize(8)
+	if x.Bool { n = 1 }
+	var r [8]u32
+	for i := usize(0); i < 8; i++ { r[i] = b.zero() }
+	if x.Op == TVar {
+		for i := usize(0); i < n; i++ { r[i] = cnf.Pos(b.F.NewVar()) }
+	} else if x.Op == TConst {
+		for i := usize(0); i < n; i++ {
+			if ((x.A >> u32(i)) & 1) != 0 { r[i] = b.one }
+		}
+	} else {
+		p := b.bits[x.A]
+		q := b.bits[x.B]
+		if x.Op == TNot { r[0] = cnf.Not(p[0]) } else if x.Op == TAnd { r[0] = b.and2(p[0], q[0]) } else if x.Op == TOr { r[0] = b.or2(p[0], q[0]) } else if x.Op == TUle { r[0] = b.geq(&q, &p) } else if x.Op == TUlt { r[0] = cnf.Not(b.geq(&p, &q)) } else if x.Op == TEq {
+			r[0] = b.one
+			for i := usize(0); i < 8; i++ { r[0] = b.and2(r[0], cnf.Not(b.xor2(p[i], q[i]))) }
+		} else if x.Op == TIte {
+			w := b.bits[x.C]
+			for i := usize(0); i < n; i++ { r[i] = b.or2(b.and2(p[0], q[i]), b.and2(cnf.Not(p[0]), w[i])) }
+		} else if x.Op == TAdd || x.Op == TAddFit {
+			s, carry := b.sum(&p, &q, b.zero())
+			if x.Op == TAdd { r = s } else { r[0] = cnf.Not(carry) }
+		} else if x.Op == TSub {
+			for i := usize(0); i < 8; i++ { q[i] = cnf.Not(q[i]) }
+			s, _ := b.sum(&p, &q, b.one)
+			r = s
+		} else if x.Op == TSubFit { r[0] = b.geq(&p, &q) } else {
+			s, fits := b.product(&p, &q)
+			if x.Op == TMul { r = s } else { r[0] = fits }
+		}
+	}
+	b.bits[t] = r
+}
+
+// Build translates the terms of `c` in their canonical order, so the clauses depend only on
+// the claim. Call it directly after c.Build for the same obligation.
+func (b *Blast) Build(v const *VC, ob const *Obligation, c const *Claim) bool {
+	b.F.Reset()
+	b.one = cnf.Pos(b.F.NewVar())
+	b.F.Add1(b.one)
+	for i := u32(0); i < c.count; i++ { b.translate(v, c.order[i]) }
+	at := ob.Facts
+	for step := usize(0); step < MaxFacts && at != 0; step++ {
+		b.F.Add1(b.bits[v.Facts[at].Term][0])
+		at = v.Facts[at].Next
+	}
+	b.F.Add1(cnf.Not(b.bits[ob.Goal][0]))
+	return !b.F.Full
+}

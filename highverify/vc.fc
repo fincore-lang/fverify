@@ -1,0 +1,276 @@
+// Package highverify proves the refined types of High-MIR (`highverify/vc.fc`).
+//
+// Generate walks one function and collects an obligation for every transition into a refined
+// type and for every operation that can trap. An obligation says: under the facts that hold
+// at this point, the predicate is true. The facts are the predicates of the parameters, the
+// conditions of the enclosing branches and the earlier checks. A failed check stops the
+// program, so after it the checked condition is a fact. This is valid only while the check is
+// executed or proven; see Static and Checked in check.fc. No fact comes from an obligation
+// that was merely assumed.
+//
+// A callee is known only by its spec: its result is a new unknown value with the facts of the
+// result predicate. A value that was read from an array is unknown too. Therefore a
+// counterexample is only a candidate until the interpreter has confirmed it.
+//
+// Terms are bit-exact: u8 has 8 bits and bool has one.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+)
+
+const (
+	MaxTerms usize = 32768
+	MaxFacts usize = 16384
+	MaxObs   usize = 2048
+
+	TVar    u8 = 1 // unknown value; A = index of the parameter + 1, or 0
+	TConst  u8 = 2 // A = value
+	TUlt    u8 = 3
+	TUle    u8 = 4
+	TEq     u8 = 5
+	TAnd    u8 = 6
+	TOr     u8 = 7
+	TNot    u8 = 8
+	TIte    u8 = 9 // A ? B : C
+	TAdd    u8 = 10 // modulo 256
+	TSub    u8 = 11
+	TMul    u8 = 12
+	TAddFit u8 = 13 // the exact sum, difference or product is in 0..255
+	TSubFit u8 = 14
+	TMulFit u8 = 15
+
+	ObParam    u8 = 1 // argument `Sub` of the call at `Node`
+	ObResult   u8 = 2 // `ret` against the result type
+	ObRefine   u8 = 3
+	ObYield    u8 = 4 // result of `if`
+	ObOverflow u8 = 5 // add.trap, sub.trap, mul.trap
+	ObBounds   u8 = 6 // array index
+
+	noTerm u32 = 0
+)
+
+type Term struct {
+	Op   u8
+	Bool bool
+	A    u32
+	B    u32
+	C    u32
+}
+
+// Fact is a list cell. A list never changes, so each obligation keeps the list of its point.
+type Fact struct {
+	Term   u32
+	Next   u32
+	Source u32 // FuncID+1 of the callee whose spec gives the fact, 0 = the function itself
+}
+
+// Obligation: Facts imply Goal.
+type Obligation struct {
+	Kind  u8
+	Node  u32 // node in the graph, 0 = none
+	Place u32 // canonical number of the node in the body (1-based)
+	Sub   u32
+	Facts u32
+	Goal  u32
+	Uses  u32 // FuncID+1 of the callee whose parameter predicate is the goal
+}
+
+type VC struct {
+	Terms     [MaxTerms]Term // 0 is reserved
+	TermCount u32
+	Facts     [MaxFacts]Fact // 0 = empty list
+	FactCount u32
+	Obs       [MaxObs]Obligation
+	ObCount   u32
+	Full      bool // a table is full: the obligations are not complete
+
+	env   [highmir.MaxValues]u32 // value -> term
+	place u32
+	fn    u32
+}
+
+func (c *VC) term(op u8, isBool bool, a u32, b u32, d u32) u32 {
+	if usize(c.TermCount) >= MaxTerms { c.Full = true; return 1 }
+	c.Terms[c.TermCount] = Term{Op: op, Bool: isBool, A: a, B: b, C: d}
+	c.TermCount++
+	return c.TermCount - 1
+}
+
+func (c *VC) know(list u32, t u32, source u32) u32 {
+	if usize(c.FactCount) >= MaxFacts { c.Full = true; return list }
+	c.Facts[c.FactCount] = Fact{Term: t, Next: list, Source: source}
+	c.FactCount++
+	return c.FactCount - 1
+}
+
+func (c *VC) oblige(kind u8, node u32, sub u32, facts u32, goal u32, uses u32) {
+	if usize(c.ObCount) >= MaxObs { c.Full = true; return }
+	c.Obs[c.ObCount] = Obligation{Kind: kind, Node: node, Place: c.place, Sub: sub, Facts: facts, Goal: goal, Uses: uses}
+	c.ObCount++
+}
+
+// pred translates a predicate. `callee` is FuncID+1 when the predicate belongs to a callee:
+// then its values are parameters, and `args` is the start of the arguments in g.Args.
+func (c *VC) pred(g const *highmir.Graph, p u32, self u32, callee u32, args u32, depth u32) u32 decreases(depth) {
+	if depth == 0 || p == 0 { c.Full = true; return 1 }
+	n := g.Preds[p]
+	if n.Op == highmir.PSelf { return self }
+	if n.Op == highmir.PU8 { return c.term(TConst, false, n.A, 0, 0) }
+	if n.Op == highmir.PBool { return c.term(TConst, true, n.A, 0, 0) }
+	if n.Op == highmir.PValue {
+		if callee != 0 { return c.env[g.Args[args+g.Values[n.A].Local]] }
+		return c.env[n.A]
+	}
+	a := c.pred(g, n.A, self, callee, args, depth-1)
+	if n.Op == highmir.PNot { return c.term(TNot, true, a, 0, 0) }
+	b := c.pred(g, n.B, self, callee, args, depth-1)
+	if n.Op == highmir.PUlt { return c.term(TUlt, true, a, b, 0) }
+	if n.Op == highmir.PUle { return c.term(TUle, true, a, b, 0) }
+	if n.Op == highmir.PAnd { return c.term(TAnd, true, a, b, 0) }
+	if n.Op == highmir.POr { return c.term(TOr, true, a, b, 0) }
+	eq := c.term(TEq, true, a, b, 0)
+	if n.Op == highmir.PNe { return c.term(TNot, true, eq, 0, 0) }
+	return eq
+}
+
+func isBoolType(g const *highmir.Graph, ty u32) bool { return g.Erase(ty) == highmir.TBool }
+
+// enter adds the obligation that `t` satisfies type `ty`, then the fact.
+func (c *VC) enter(g const *highmir.Graph, kind u8, node u32, ty u32, t u32, facts u32) u32 {
+	if g.KindOf(ty) != highmir.TKRefined { return facts }
+	goal := c.pred(g, g.Types[ty].Pred, t, 0, 0, highmir.MaxDepth)
+	c.oblige(kind, node, 0, facts, goal, 0)
+	return c.know(facts, goal, 0)
+}
+
+// region returns the term of its result and the facts at its end.
+func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u32) decreases(depth) {
+	if depth == 0 { c.Full = true; return 1, facts }
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		op := n.Op
+		c.place++
+		a := c.env[n.A]
+		b := c.env[n.B]
+		var v u32 = 0
+		if op == highmir.NYield || op == highmir.NRet {
+			if op == highmir.NRet { facts = c.enter(g, ObResult, id, g.Funcs[c.fn].Result, a, facts) }
+			return a, facts
+		} else if op == highmir.NConst {
+			v = c.term(TConst, isBoolType(g, g.TypeOf(n.Dst)), n.Imm, 0, 0)
+		} else if op == highmir.NUlt {
+			v = c.term(TUlt, true, a, b, 0)
+		} else if op == highmir.NUle {
+			v = c.term(TUle, true, a, b, 0)
+		} else if op == highmir.NEq {
+			v = c.term(TEq, true, a, b, 0)
+		} else if op == highmir.NNe {
+			v = c.term(TNot, true, c.term(TEq, true, a, b, 0), 0, 0)
+		} else if op == highmir.NAnd {
+			v = c.term(TAnd, true, a, b, 0)
+		} else if op == highmir.NOr {
+			v = c.term(TOr, true, a, b, 0)
+		} else if op == highmir.NNot {
+			v = c.term(TNot, true, a, 0, 0)
+		} else if op == highmir.NAdd || op == highmir.NSub || op == highmir.NMul {
+			k := op - highmir.NAdd
+			if n.Mode == highmir.ModeTrap {
+				fits := c.term(TAddFit+k, true, a, b, 0)
+				c.oblige(ObOverflow, id, 0, facts, fits, 0)
+				facts = c.know(facts, fits, 0)
+			}
+			v = c.term(TAdd+k, false, a, b, 0)
+		} else if op == highmir.NRefine {
+			facts = c.enter(g, ObRefine, id, g.TypeOf(n.Dst), a, facts)
+			v = a
+		} else if op == highmir.NIf {
+			x, inA := c.region(g, n.Then, c.know(facts, a, 0), depth-1)
+			y, inB := c.region(g, n.Else, c.know(facts, c.term(TNot, true, a, 0, 0), 0), depth-1)
+			outer := facts
+			facts = c.leave(inA, outer, a, facts)
+			facts = c.leave(inB, outer, c.term(TNot, true, a, 0, 0), facts)
+			if n.Dst != 0 {
+				v = c.term(TIte, isBoolType(g, g.TypeOf(n.Dst)), a, x, y)
+				facts = c.enter(g, ObYield, id, g.TypeOf(n.Dst), v, facts)
+			}
+		} else if op == highmir.NCall {
+			src := n.Callee + 1
+			for k := u32(0); k < n.ArgCount; k++ {
+				ty := g.TypeOf(g.Param(n.Callee, k))
+				if g.KindOf(ty) != highmir.TKRefined { continue }
+				goal := c.pred(g, g.Types[ty].Pred, c.env[g.Args[n.ArgStart+k]], src, n.ArgStart, highmir.MaxDepth)
+				c.oblige(ObParam, id, k, facts, goal, src)
+				facts = c.know(facts, goal, 0)
+			}
+			v = c.term(TVar, isBoolType(g, g.TypeOf(n.Dst)), 0, 0, 0)
+			res := g.Funcs[n.Callee].Result
+			if g.KindOf(res) == highmir.TKRefined {
+				facts = c.know(facts, c.pred(g, g.Types[res].Pred, v, src, n.ArgStart, highmir.MaxDepth), src)
+			}
+		} else if op == highmir.NRead || op == highmir.NWrite {
+			ln := g.Types[g.TypeOf(n.A)].Len
+			if ln <= 255 {
+				in := c.term(TUlt, true, b, c.term(TConst, false, ln, 0, 0), 0)
+				c.oblige(ObBounds, id, 0, facts, in, 0)
+				facts = c.know(facts, in, 0)
+			}
+			if op == highmir.NRead { v = c.term(TVar, isBoolType(g, g.TypeOf(n.Dst)), 0, 0, 0) }
+		}
+		if n.Dst != 0 { c.env[n.Dst] = v }
+		id = n.Next
+	}
+	c.Full = true // a validated region has an end
+	return 1, facts
+}
+
+// leave copies the facts of a closed branch to the code after it as `cond implies fact`.
+// The terms stay valid there, because a term is a value and not a name.
+func (c *VC) leave(inner u32, outer u32, cond u32, facts u32) u32 {
+	no := c.term(TNot, true, cond, 0, 0)
+	for step := usize(0); step < MaxFacts && inner != outer && inner != 0; step++ {
+		x := c.Facts[inner]
+		facts = c.know(facts, c.term(TOr, true, no, x.Term, 0), x.Source)
+		inner = x.Next
+	}
+	return facts
+}
+
+// Generate fills the obligations of function `f`. The graph must be validated. It returns
+// false when a table is full; then nothing about the function is known.
+func (c *VC) Generate(g const *highmir.Graph, f u32) bool {
+	c.TermCount = 1
+	c.FactCount = 1
+	c.ObCount = 0
+	c.Full = false
+	c.place = 0
+	c.fn = f
+	c.env[0] = 0
+	var facts u32 = 0
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
+		p := g.Param(f, k)
+		ty := g.TypeOf(p)
+		c.env[p] = c.term(TVar, isBoolType(g, ty), k+1, 0, 0)
+		// The caller proves or checks this predicate before the body starts.
+		if g.KindOf(ty) == highmir.TKRefined {
+			facts = c.know(facts, c.pred(g, g.Types[ty].Pred, c.env[p], 0, 0, highmir.MaxDepth), 0)
+		}
+	}
+	_, _ = c.region(g, g.Funcs[f].Body, facts, highmir.MaxDepth)
+	return !c.Full
+}
+
+func KindName(kind u8) string {
+	if kind == ObParam { return "argument" }
+	if kind == ObResult { return "result" }
+	if kind == ObRefine { return "refine" }
+	if kind == ObYield { return "if result" }
+	if kind == ObOverflow { return "overflow" }
+	if kind == ObBounds { return "array index" }
+	return "unknown"
+}
+
+// IsRefinement separates the obligations of refined types from operations that may trap by
+// their definition. The strict profile requires only the first group.
+func IsRefinement(kind u8) bool { return kind <= ObYield }

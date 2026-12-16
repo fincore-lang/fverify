@@ -1,8 +1,13 @@
 FINC ?= $(shell if [ -x /home/rossen/dev/fincore-lang/fincore/bin/finc ]; then echo /home/rossen/dev/fincore-lang/fincore/bin/finc; else echo finc; fi)
 
-.PHONY: all test
+.PHONY: all test test-host
 
 all: test
 
 test:
 	$(FINC) test -v ./verify
+	$(FINC) test -v ./highverify
+
+# The common test with SQLite and RV64 code is a separate module.
+test-host:
+	$(FINC) test -v ./host/common
