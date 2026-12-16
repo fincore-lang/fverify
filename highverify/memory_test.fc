@@ -33,7 +33,7 @@ func within(t *testing.T, f u32, limA u64, limB u64, exact bool) {
 	for a := u64(0); a <= limA; a++ {
 		for b := u64(0); b <= limB; b++ {
 			args := [2]u64{a, b}
-			r := it.Run(&g, f, args[:params], 1000000)
+			r := it.Run(&g, word, f, args[:params], 1000000)
 			if r.Status == highmir.RunLimit { t.Error("the interpreter reached a limit"); return }
 			if r.Status == highmir.RunTrap && r.Trap == highmir.TrapParam && r.Site == 0 { continue }
 			u := it.Usage(isRef && r.Status == highmir.RunOk)
@@ -225,7 +225,7 @@ func TestFullLoopTableGivesNoMemoryBound(t *testing.T) {
 		g.Ret(r, arg)
 	}
 	g.InferEffects()
-	if !highmir.Validate(&g, &chk) || !an.Run(&g, 2, Budget) { t.Error("run") }
+	if !highmir.Validate(&g, &chk) || !an.Run(&g, word, 2, Budget) { t.Error("run") }
 	ends(t, 2, highverify.Unknown, highverify.WhyTooLarge, "full loop table")
 	if an.Funcs[2].Mem.Status != highverify.Unknown || an.Funcs[2].Mem.Why != highverify.WhyTooLarge || an.Funcs[2].Mem.Peak[B] != highverify.Endless { t.Error("no bound from missing loop results") }
 }

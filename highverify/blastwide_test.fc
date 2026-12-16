@@ -7,12 +7,14 @@ import (
 	"github.com/fincore-lang/fsolve/cdcl"
 )
 
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
+
 // exact gives the value of a term from the integer rules of highmir, which have their own
 // test against results from outside the compiler.
 func exact(op u8, ty u32, a u64, b u64) (u64, bool) {
 	un := ty
-	if op == TShl { return highmir.Arith(highmir.NShl, ty, a, b) }
-	if op == TShr || op == TSar { return highmir.Arith(highmir.NShr, ty, a, b) }
+	if op == TShl { return highmir.Arith(highmir.NShl, ty, a, b, word.Word) }
+	if op == TShr || op == TSar { return highmir.Arith(highmir.NShr, ty, a, b, word.Word) }
 	if op == TBand { return a & b, true }
 	if op == TBor { return a | b, true }
 	if op == TBxor { return a ^ b, true }
@@ -22,7 +24,7 @@ func exact(op u8, ty u32, a u64, b u64) (u64, bool) {
 	how := highmir.NAdd
 	if op == TSub || op == TSubFit || op == TSubFitS { how = highmir.NSub }
 	if op == TMul || op == TMulFit || op == TMulFitS { how = highmir.NMul }
-	v, fits := highmir.Arith(how, un, a, b)
+	v, fits := highmir.Arith(how, un, a, b, word.Word)
 	if op >= TAddFit && op <= TMulFitS { return flag(fits), false }
 	return v, true
 }
@@ -39,7 +41,7 @@ func TestWideClausesOfEveryOperation(t *testing.T) {
 	var seed u64 = 88172645463325252
 	for ty := highmir.TU8; ty <= highmir.TI64; ty++ {
 		if !highmir.IsInt(ty) { continue }
-		bits := u8(highmir.Bits(ty))
+		bits := u8(highmir.Bits(ty, word.Word))
 		signed := highmir.IsSigned(ty)
 		for op := TUlt; op <= TSar; op++ {
 			if op == TAnd || op == TOr || op == TNot || op == TIte { continue }
@@ -47,12 +49,12 @@ func TestWideClausesOfEveryOperation(t *testing.T) {
 			if !signed && (op == TSlt || op == TSle || op == TAddFitS || op == TSubFitS || op == TMulFitS || op == TSar) { continue }
 			for round := u32(0); round < 24; round++ {
 				seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
-				a := highmir.Extend(ty, seed)
-				b := highmir.Extend(ty, seed>>11)
-				if round%3 == 0 { b = highmir.Extend(ty, b & 7) }
-				if round%4 == 1 { a = highmir.Greatest(ty) }
-				if round%4 == 2 { a = highmir.Least(ty) }
-				if round%5 == 1 { b = highmir.Extend(ty, 0xFFFFFFFFFFFFFFFF) }
+				a := highmir.Extend(ty, seed, word.Word)
+				b := highmir.Extend(ty, seed>>11, word.Word)
+				if round%3 == 0 { b = highmir.Extend(ty, b & 7, word.Word) }
+				if round%4 == 1 { a = highmir.Greatest(ty, word.Word) }
+				if round%4 == 2 { a = highmir.Least(ty, word.Word) }
+				if round%5 == 1 { b = highmir.Extend(ty, 0xFFFFFFFFFFFFFFFF, word.Word) }
 				if round%5 == 2 { b = a }
 				shift := op == TShl || op == TShr || op == TSar
 				var bb u8 = bits

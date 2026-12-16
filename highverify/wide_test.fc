@@ -30,7 +30,7 @@ func TestIndexAtTwoToThe32(t *testing.T) {
 	r := rep.Results[0]
 	if r.Args[0] != big || r.Args[1] != big { t.Error("the only counterexample is i = n = 2^32") }
 	args := [2]u64{r.Args[0], r.Args[1]}
-	if o := it.Run(&g, f, args[:], 100); o.Status != highmir.RunTrap || o.Trap != highmir.TrapRefine { t.Error("the interpreter must confirm it") }
+	if o := it.Run(&g, word, f, args[:], 100); o.Status != highmir.RunTrap || o.Trap != highmir.TrapRefine { t.Error("the interpreter must confirm it") }
 	// With 32 bits the number does not exist: i + 1 wraps at the last one.
 	_ = prove(t, "func @f(%0: u32) -> u32 {\n  %1: u32 = const 1\n  %2: u32 = add.trap %0, %1\n  ret %2\n}\n", "f", Budget)
 	expect(t, 0, highverify.ObOverflow, highverify.Disproved, 0, "overflow of u32")
@@ -46,7 +46,7 @@ func TestWideLoops(t *testing.T) {
 	x = an.Loops[0]
 	if x.Status != highverify.Proven || x.Backs != 33337 || x.Step != 3 || !x.Signed { t.Error("signed counter") }
 	none := [0]u64{}
-	if o := it.Run(&g, 0, none[:], 1000000); o.Status != highmir.RunOk || o.Value != 100001 { t.Error("the counter in the interpreter") }
+	if o := it.Run(&g, word, 0, none[:], 1000000); o.Status != highmir.RunOk || o.Value != 100001 { t.Error("the counter in the interpreter") }
 	// All numbers of 64 bits: there is a bound, and it is the largest one.
 	_ = analyse(t, "func @count(%0: u64) -> u64 {\n  %1: u64 = const 0\n  %2: u64 = const 1\n  %3: u64 = loop (%4: u64 = %1) {\n    %5: bool = ult %4, %0\n    if %5 {\n      %6: u64 = add.wrap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n", "count", Budget)
 	if an.Loops[0].Status != highverify.Proven || an.Loops[0].Backs != 0xFFFFFFFFFFFFFFFF { t.Error("u64") }

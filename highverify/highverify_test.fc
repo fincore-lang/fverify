@@ -20,6 +20,7 @@ var m ir.Module
 var lw highmir.Lowering
 var ssa ir.SSAWork
 var it highmir.Interp
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
 var chk highmir.Check
 
 const Budget u32 = 20000
@@ -30,7 +31,7 @@ func prove(t *testing.T, text string, name string, budget u32) u32 {
 	if !highmir.Parse(const []byte(text), &g, &p) || !highmir.Validate(&g, &chk) { t.Error(text); return 0 }
 	if _, e := store.PublishGraph[store.Memory](&mem, &w.St, &g, const []byte("t")); e != store.Ok { t.Error("publish") }
 	f, _ := g.FindFunc(const []byte(name))
-	if !highverify.VerifyOne[store.Memory](&mem, &w, &g, f, budget, &rep) { t.Error("obligations") }
+	if !highverify.VerifyOne[store.Memory](&mem, &w, &g, word, f, budget, &rep) { t.Error("obligations") }
 	return f
 }
 
@@ -70,7 +71,7 @@ func TestIndexProvenByBranchAndDisprovedOutside(t *testing.T) {
 	r := rep.Results[1]
 	if r.ArgN != 2 || r.Args[0] != r.Args[1] { t.Error("the counterexample must be i == n") }
 	args := [2]u64{u64(r.Args[0]), u64(r.Args[1])}
-	out := it.Run(&g, f, args[:], 1000)
+	out := it.Run(&g, word, f, args[:], 1000)
 	if out.Status != highmir.RunTrap || out.Trap != highmir.TrapRefine { t.Error("the counterexample must fail in the interpreter") }
 	if rep.Open != 1 || rep.OpenKind != highverify.ObRefine { t.Error("the report must name the open refinement") }
 }
@@ -130,7 +131,7 @@ func TestDecisionsAgreeWithTheInterpreter(t *testing.T) {
 		for a := u32(0); a <= s.LimA; a++ {
 			for b := u32(0); b <= s.LimB; b += 3 {
 				args := [2]u64{u64(a), u64(b)}
-				r := it.Run(&g, f, args[:s.Params], 10000)
+				r := it.Run(&g, word, f, args[:s.Params], 10000)
 				if r.Status == highmir.RunTrap && !(r.Trap == highmir.TrapParam && r.Site == 0) { traps = true }
 			}
 		}
@@ -163,8 +164,8 @@ func TestUnknownHasAReason(t *testing.T) {
 
 func TestUnprovenConditionIsNeverAssumed(t *testing.T) {
 	_ = prove(t, "func @f(%0: u8) -> {u8 | ult(self, 8)} {\n  ret %0\n}\n", "f", Budget)
-	if highverify.Compile(&g, &m, &lw, highverify.Static, &rep, "x") { t.Error("the static profile must refuse an open refinement") }
-	if !highverify.Compile(&g, &m, &lw, highverify.Checked, &rep, "x") { t.Error("the checked profile must accept it") }
+	if highverify.Compile(&g, word, &m, &lw, highverify.Static, &rep, "x") { t.Error("the static profile must refuse an open refinement") }
+	if !highverify.Compile(&g, word, &m, &lw, highverify.Checked, &rep, "x") { t.Error("the checked profile must accept it") }
 	asserts := 0
 	for i := u32(0); i < m.InstCount; i++ {
 		if m.Insts[i].Op == ir.OpAssume { t.Error("no OpAssume") }
@@ -172,7 +173,7 @@ func TestUnprovenConditionIsNeverAssumed(t *testing.T) {
 	}
 	vr, _ := ir.ValidateModuleStrict(&m, &ssa)
 	if asserts != 1 || !vr.OK { t.Error("the check must stay in the code") }
-	_, e := highverify.PublishVerified[store.Memory](&mem, &w, &g, const []byte("main"), Budget, &rep)
+	_, e := highverify.PublishVerified[store.Memory](&mem, &w, &g, word, const []byte("main"), Budget, &rep)
 	if e != highverify.PublishOpen || rep.Disproved != 1 { t.Error("an open refinement must not be published") }
 	if _, ok := mem.GetHead(const []byte("main")); ok { t.Error("the head must not exist") }
 	// The fact after a failed check does not prove the check itself, nor an earlier one.

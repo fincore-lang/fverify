@@ -165,7 +165,7 @@ func (r *Relate) Solve() bool {
 		}
 		if !ok { r.Complete = false; return false }
 	}
-	r.Complete = r.In.Run(&r.Rules, 0, args[:], 1000).Status == highmir.RunOk
+	r.Complete = r.In.Run(&r.Rules, highmir.Words(highmir.MaxWord), 0, args[:], 1000).Status == highmir.RunOk
 	return r.Complete
 }
 

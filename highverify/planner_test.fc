@@ -29,7 +29,7 @@ func planned(t *testing.T, code string, root string, tg highverify.Target) bool 
 
 func lowered(t *testing.T, tg const *highverify.Target) bool {
 	if !pn.Write(&g, &an, tg, &plan) { t.Error("write"); return false }
-	if !highmir.LowerPlanned(&g, &plan, &m, &lw, "planned") { t.Error(lw.Error); return false }
+	if !highmir.LowerPlanned(&g, word, &plan, &m, &lw, "planned") { t.Error(lw.Error); return false }
 	vr, sr := ir.ValidateModuleStrict(&m, &ssa)
 	if !vr.OK || !sr.OK { t.Error("the Low-MIR of a plan must be strict"); }
 	return vr.OK && sr.OK
@@ -47,7 +47,7 @@ func same(t *testing.T, f u32, a u64, b u64) bool {
 	args := [2]u64{a, b}
 	low := [2]i64{i64(a), i64(b)}
 	n := g.Funcs[f].ParamCount
-	h := it.Run(&g, f, args[:n], 200000)
+	h := it.Run(&g, word, f, args[:n], 200000)
 	if h.Status == highmir.RunLimit { return true }
 	l := vm.Run(&m, f, low[:n], 20000000)
 	ok := false
@@ -344,7 +344,7 @@ func TestRandomPlansKeepTheBehaviour(t *testing.T) {
 		seed = round*7919 + 1
 		quiet = round%2 == 0
 		program()
-		if !an.Run(&g, 2, 2000) { t.Error("run"); return }
+		if !an.Run(&g, word, 2, 2000) { t.Error("run"); return }
 		for place := highmir.PlaceFrame; place <= highmir.PlaceRC; place++ {
 			tg := prefer(place)
 			tg.Stack = 6000
@@ -398,7 +398,7 @@ func TestLiveObjectsDoNotShareASlot(t *testing.T) {
 // Regions and tasks are not analysed yet. Every answer must stay open, and no plan is made.
 func TestTasksAreUnknownToTheAnalyses(t *testing.T) {
 	for i := u32(0); i < tasks.Count; i++ {
-		if !highmir.Parse(const []byte(tasks.Text(i)), &g, &p) || !an.Run(&g, 0, Budget) { t.Error("run"); return }
+		if !highmir.Parse(const []byte(tasks.Text(i)), &g, &p) || !an.Run(&g, word, 0, Budget) { t.Error("run"); return }
 		tg := target()
 		if an.Rel.Complete || an.Funcs[0].Status != highverify.Unknown || an.Funcs[0].Mem.Status != highverify.Unknown || pn.Choose(&g, &an, 0, &tg) { t.Error("nothing is known") }
 	}

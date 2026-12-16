@@ -100,14 +100,14 @@ func TestRandomProgramsStayWithinTheirBounds(t *testing.T) {
 		quiet = round%2 == 0
 		program()
 		if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); return }
-		if !an.Run(&g, 2, 2000) { t.Error("run"); return }
+		if !an.Run(&g, word, 2, 2000) { t.Error("run"); return }
 		m := an.Funcs[2].Mem
 		if m.Status != highverify.Proven { t.Error(highverify.WhyText(m.Why)); continue }
 		for l := u32(0); l < an.LoopCnt; l++ { if an.Loops[l].Status != highverify.Proven || an.Loops[l].Backs > 4 { t.Error("loop bound") } }
 		var worst u64 = 0
 		for a := u64(0); a < 6; a++ {
 			args := [2]u64{a * 51, 0}
-			r := it.Run(&g, 2, args[:], 200000)
+			r := it.Run(&g, word, 2, args[:], 200000)
 			if r.Status != highmir.RunOk && r.Status != highmir.RunTrap { continue }
 			runs++
 			if r.Status == highmir.RunOk { ok++ }

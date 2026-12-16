@@ -8,6 +8,10 @@
 // A stored proof belongs to a body ID, a logic version and the exact claim. The claim names
 // the spec IDs of the callees but not their bodies. So the proofs of a caller stay valid when
 // a callee gets another body with the same spec, and no proof fits a changed contract.
+//
+// An obligation speaks about one Layout. If its function has a value of type usize or
+// isize, the claim names the word, so a proof for 64 bits is never found for 32. Other
+// obligations are the same for every target, and so are their proofs. The record of a body is for one word.
 package highverify pure
 
 import (
@@ -138,8 +142,8 @@ func (w *Work) accept(k u32, cert const []byte) bool {
 
 // CheckCertificate decides whether `cert` proves obligation `k` of function `f`. It builds
 // the obligation from the graph.
-func CheckCertificate(w *Work, g const *highmir.Graph, f u32, k u32, cert const []byte) bool {
-	if !highmir.Validate(g, &w.St.Check) || !w.St.Ids.Compute(g) || !w.vc.Generate(g, f) || k >= w.vc.ObCount { return false }
+func CheckCertificate(w *Work, g const *highmir.Graph, lay highmir.Layout, f u32, k u32, cert const []byte) bool {
+	if !highmir.ValidateFor(g, lay, &w.St.Check) || !w.St.Ids.Compute(g) || !w.vc.Generate(g, lay, f) || k >= w.vc.ObCount { return false }
 	var h [32]byte
 	return w.prepare(w.St.Ids.Spec[:], k, &h) && w.accept(k, cert)
 }
@@ -177,10 +181,10 @@ func (w *Work) replay(g const *highmir.Graph, f u32, r *Result) highmir.Outcome 
 			if w.sat.Value(cnf.VarOf(w.blast.bits[t][b])) { args[x.A-1] |= u64(1) << u64(b) }
 		}
 	}
-	for i := u32(0); i < n; i++ { args[i] = highmir.Extend(g.Erase(g.TypeOf(g.Param(f, i))), args[i]) }
+	for i := u32(0); i < n; i++ { args[i] = highmir.Extend(g.Erase(g.TypeOf(g.Param(f, i))), args[i], w.vc.lay.Word) }
 	r.ArgN = n
 	for i := usize(0); i < MaxArgsShown && i < usize(n); i++ { r.Args[i] = args[i] }
-	return w.in.Run(g, f, args[:n], 1000000)
+	return w.in.Run(g, w.vc.lay, f, args[:n], 1000000)
 }
 
 // decide runs the solver. After Proven the certificate is in w.sat.Cert.
@@ -213,9 +217,9 @@ func findProof[S store.Store](s *S, w *Work, body const *[32]byte, k u32, rep *R
 }
 
 // verifyFunc decides every obligation of `f`. The graph is valid and w.St.Ids is computed.
-func verifyFunc[S store.Store](s *S, w *Work, g const *highmir.Graph, f u32, budget u32, rep *Report) {
+func verifyFunc[S store.Store](s *S, w *Work, g const *highmir.Graph, lay highmir.Layout, f u32, budget u32, rep *Report) {
 	rep.Count = 0
-	rep.Complete = w.vc.Generate(g, f)
+	rep.Complete = w.vc.Generate(g, lay, f)
 	body := w.St.Ids.Body[f]
 	if !rep.Complete {
 		if rep.Open == 0 { rep.OpenFunc = f; rep.OpenKind = 0; rep.OpenWhat = Result{Status: Unknown, Why: WhyTooLarge} }
@@ -257,22 +261,22 @@ func verifyFunc[S store.Store](s *S, w *Work, g const *highmir.Graph, f u32, bud
 // VerifyGraph decides the obligations of all functions with the proofs in `s` and stores new
 // proofs. The bodies must already be in the store. The results of one function at a time are
 // in rep.Results; use VerifyOne for a chosen function.
-func VerifyGraph[S store.Store](s *S, w *Work, g const *highmir.Graph, budget u32, rep *Report) bool {
+func VerifyGraph[S store.Store](s *S, w *Work, g const *highmir.Graph, lay highmir.Layout, budget u32, rep *Report) bool {
 	rep.Clear()
-	if !highmir.Validate(g, &w.St.Check) || !w.St.Ids.Compute(g) { rep.Complete = false; return false }
+	if !highmir.ValidateFor(g, lay, &w.St.Check) || !w.St.Ids.Compute(g) { rep.Complete = false; return false }
 	all := true
 	for f := u32(0); f < g.FuncCount; f++ {
-		verifyFunc[S](s, w, g, f, budget, rep)
+		verifyFunc[S](s, w, g, lay, f, budget, rep)
 		if !rep.Complete { all = false }
 	}
 	rep.Complete = all
 	return true
 }
 
-func VerifyOne[S store.Store](s *S, w *Work, g const *highmir.Graph, f u32, budget u32, rep *Report) bool {
+func VerifyOne[S store.Store](s *S, w *Work, g const *highmir.Graph, lay highmir.Layout, f u32, budget u32, rep *Report) bool {
 	rep.Clear()
-	if !highmir.Validate(g, &w.St.Check) || !w.St.Ids.Compute(g) || f >= g.FuncCount { rep.Complete = false; return false }
-	verifyFunc[S](s, w, g, f, budget, rep)
+	if !highmir.ValidateFor(g, lay, &w.St.Check) || !w.St.Ids.Compute(g) || f >= g.FuncCount { rep.Complete = false; return false }
+	verifyFunc[S](s, w, g, lay, f, budget, rep)
 	return rep.Complete
 }
 
@@ -297,6 +301,9 @@ func RecordText(code u8) string {
 	return "unknown"
 }
 
+// RecordKey: a body can have one record for each word.
+func RecordKey(lay highmir.Layout) u32 { return RecordVersion<<8 | lay.Word }
+
 // putRecord stores which proof answers each obligation of the body verified last.
 func putRecord[S store.Store](s *S, w *Work, body const *[32]byte, rep const *Report) bool {
 	n := usize(rep.Count) * recordItem
@@ -309,14 +316,14 @@ func putRecord[S store.Store](s *S, w *Work, body const *[32]byte, rep const *Re
 			w.rec[at+33+i] = r.Proof[i]
 		}
 	}
-	return store.PutDerived[S](s, body, store.DerivedCertificate, const []byte(Logic), RecordVersion, w.rec[:n]) == store.Ok
+	return store.PutDerived[S](s, body, store.DerivedCertificate, const []byte(Logic), RecordKey(w.vc.lay), w.rec[:n]) == store.Ok
 }
 
 // checkFunc compares the record of `f` with obligations that it builds again.
-func checkFunc[S store.Store](s *S, w *Work, g const *highmir.Graph, f u32) u8 {
+func checkFunc[S store.Store](s *S, w *Work, g const *highmir.Graph, lay highmir.Layout, f u32) u8 {
 	body := w.St.Ids.Body[f]
-	if !w.vc.Generate(g, f) { return RecordGraph }
-	n, ok := s.GetDerived(&body, store.DerivedCertificate, const []byte(Logic), RecordVersion, w.rec[:])
+	if !w.vc.Generate(g, lay, f) { return RecordGraph }
+	n, ok := s.GetDerived(&body, store.DerivedCertificate, const []byte(Logic), RecordKey(w.vc.lay), w.rec[:])
 	if !ok { return RecordMissing }
 	if n != usize(w.vc.ObCount)*recordItem { return RecordCount }
 	for k := u32(0); k < w.vc.ObCount; k++ {
@@ -342,18 +349,18 @@ func checkFunc[S store.Store](s *S, w *Work, g const *highmir.Graph, f u32) u8 {
 
 // CheckGraph accepts a graph as verified only if every function has a complete record with
 // valid certificates. It does not run the solver and trusts nothing in the store.
-func CheckGraph[S store.Store](s *S, w *Work, g const *highmir.Graph, badFunc *u32) u8 {
-	if !highmir.Validate(g, &w.St.Check) || !w.St.Ids.Compute(g) { return RecordGraph }
+func CheckGraph[S store.Store](s *S, w *Work, g const *highmir.Graph, lay highmir.Layout, badFunc *u32) u8 {
+	if !highmir.ValidateFor(g, lay, &w.St.Check) || !w.St.Ids.Compute(g) { return RecordGraph }
 	for f := u32(0); f < g.FuncCount; f++ {
-		if e := checkFunc[S](s, w, g, f); e != RecordOk { *badFunc = f; return e }
+		if e := checkFunc[S](s, w, g, lay, f); e != RecordOk { *badFunc = f; return e }
 	}
 	return RecordOk
 }
 
 // CheckHead is CheckGraph for the stored snapshot behind `head`.
-func CheckHead[S store.Store](s *S, w *Work, head const []byte, badFunc *u32) u8 {
+func CheckHead[S store.Store](s *S, w *Work, lay highmir.Layout, head const []byte, badFunc *u32) u8 {
 	if store.LoadHead[S](s, &w.St, head, &w.graph) != store.Ok { return RecordGraph }
-	return CheckGraph[S](s, w, &w.graph, badFunc)
+	return CheckGraph[S](s, w, &w.graph, lay, badFunc)
 }
 
 const (
@@ -388,7 +395,7 @@ const (
 // PublishVerified verifies `g` under the head `<head>.draft` and moves `head` only when every
 // refined type of every function is proven and CheckGraph accepts the result. Instances
 // without a machine test result are marked as pending.
-func PublishVerified[S store.Store](s *S, w *Work, g const *highmir.Graph, head const []byte, budget u32, rep *Report) (u64, u8) {
+func PublishVerified[S store.Store](s *S, w *Work, g const *highmir.Graph, lay highmir.Layout, head const []byte, budget u32, rep *Report) (u64, u8) {
 	var draft [store.MaxName]byte
 	suffix := const []byte(".draft")
 	if len(head) == 0 || len(head)+len(suffix) > len(draft) { return 0, PublishStore }
@@ -397,13 +404,13 @@ func PublishVerified[S store.Store](s *S, w *Work, g const *highmir.Graph, head 
 	rep.Clear()
 	if _, e := store.PublishGraph[S](s, &w.St, g, draft[:len(head)+len(suffix)]); e != store.Ok { return 0, PublishStore }
 	for f := u32(0); f < g.FuncCount; f++ {
-		verifyFunc[S](s, w, g, f, budget, rep)
+		verifyFunc[S](s, w, g, lay, f, budget, rep)
 		body := w.St.Ids.Body[f]
 		if rep.Complete && !putRecord[S](s, w, &body, rep) { return 0, PublishStore }
 	}
 	if rep.Open > 0 { return 0, PublishOpen }
 	var bad u32 = 0
-	if CheckGraph[S](s, w, g, &bad) != RecordOk { return 0, PublishRecord }
+	if CheckGraph[S](s, w, g, lay, &bad) != RecordOk { return 0, PublishRecord }
 	snap, e := store.PublishGraph[S](s, &w.St, g, head)
 	if e != store.Ok { return 0, PublishStore }
 	for f := u32(0); f < g.FuncCount; f++ {
@@ -416,10 +423,10 @@ func PublishVerified[S store.Store](s *S, w *Work, g const *highmir.Graph, head 
 // Compile lowers `g` for a profile. Static refuses a graph with an open refinement in `rep`,
 // the report of VerifyGraph. Checked accepts it. In both profiles each check stays in the
 // code as OpAssert, so an unproven condition never becomes a silent OpAssume.
-func Compile(g const *highmir.Graph, m *ir.Module, lw *highmir.Lowering, profile u8, rep const *Report, name string) bool {
+func Compile(g const *highmir.Graph, lay highmir.Layout, m *ir.Module, lw *highmir.Lowering, profile u8, rep const *Report, name string) bool {
 	if profile == Static && (!rep.Complete || rep.Open > 0 || rep.Total == 0) && hasRefinement(g) { return false }
 	if profile != Static && profile != Checked { return false }
-	if !highmir.Lower(g, m, lw, name) { return false }
+	if !highmir.Lower(g, lay, m, lw, name) { return false }
 	for i := u32(0); i < m.InstCount; i++ {
 		if m.Insts[i].Op == ir.OpAssume { return false }
 	}

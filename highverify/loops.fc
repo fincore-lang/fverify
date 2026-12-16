@@ -72,6 +72,7 @@ type edge struct {
 }
 
 type Analysis struct {
+	Lay     highmir.Layout // of the target that the answers are for
 	W       Work
 	Rel     Relate
 	Loops   [MaxLoopInfo]LoopInfo
@@ -384,7 +385,7 @@ func (x *Analysis) descend(g const *highmir.Graph, f u32) {
 	var c u64 = 0xFFFFFFFFFFFFFFFF
 	for i := usize(0); i < n; i++ {
 		h := who[i]
-		if !x.W.vc.Generate(g, h) { continue }
+		if !x.W.vc.Generate(g, x.Lay, h) { continue }
 		mine := x.paramTerm(g, h, pick[h])
 		if v := x.upper(x.W.vc.ParamFacts, mine); v > hi { hi = v }
 		for k := u32(0); k < x.W.vc.PointCount; k++ {
@@ -418,7 +419,7 @@ func (x *Analysis) contracts(g const *highmir.Graph) {
 		changed := false
 		for f := u32(0); f < g.FuncCount; f++ {
 			if x.W.vc.Distrust[f] || !x.Funcs[f].InScope || g.KindOf(g.Funcs[f].Result) != highmir.TKRefined { continue }
-			ok := x.W.vc.Generate(g, f)
+			ok := x.W.vc.Generate(g, x.Lay, f)
 			for i := u32(0); i < x.W.vc.ObCount && ok; i++ {
 				ob := x.W.vc.Obs[i]
 				if ob.Kind == ObResult && x.ask(ob.Facts, ob.Goal) != askYes { ok = false }
@@ -431,12 +432,13 @@ func (x *Analysis) contracts(g const *highmir.Graph) {
 
 // Run analyses every function that a call of `root` can reach. `budget` is the number of
 // conflicts for one question to the solver. It returns false for an invalid graph.
-func (x *Analysis) Run(g const *highmir.Graph, root u32, budget u32) bool {
+func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, budget u32) bool {
+	x.Lay = lay
 	x.LoopCnt = 0
 	x.edgeCnt = 0
 	x.budget = budget
 	x.Asked = 0
-	if !highmir.Validate(g, &x.W.St.Check) || !x.W.St.Ids.Compute(g) || root >= g.FuncCount { return false }
+	if !highmir.ValidateFor(g, lay, &x.W.St.Check) || !x.W.St.Ids.Compute(g) || root >= g.FuncCount { return false }
 	_ = x.Rel.Analyze(g, root)
 	for f := u32(0); f < g.FuncCount; f++ {
 		x.Funcs[f] = FuncInfo{InScope: f == root || x.Rel.MayCall(root, f), Status: Proven, Depth: 1}
@@ -448,7 +450,7 @@ func (x *Analysis) Run(g const *highmir.Graph, root u32, budget u32) bool {
 		if !me.InScope { continue }
 		me.Loops = x.LoopCnt
 		if !x.Rel.Complete { me.Status = Unknown; me.Why = WhyRelations; continue }
-		if !x.W.vc.Generate(g, f) { me.Status = Unknown; me.Why = WhyTooLarge; continue }
+		if !x.W.vc.Generate(g, x.Lay, f) { me.Status = Unknown; me.Why = WhyTooLarge; continue }
 		n := x.W.vc.LoopCount - 1
 		if usize(x.LoopCnt)+usize(n) > MaxLoopInfo { me.Status = Unknown; me.Why = WhyTooLarge; continue }
 		me.LoopCnt = n

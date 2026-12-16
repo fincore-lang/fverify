@@ -13,14 +13,14 @@ import (
 const (
 	// Logic is part of every proof. Change it when the meaning of an obligation, its bytes or
 	// the translation to clauses changes; old proofs are then not found.
-	Logic = "fverify.high.bv64.rup.2"
+	Logic = "fverify.high.bv64.rup.3"
 
-	ClaimHeader = "fverify.claim.1\x00"
+	ClaimHeader = "fverify.claim.2\x00"
 	MaxClaim    usize = 65536
 )
 
 // Claim is the canonical form of an obligation:
-//   header, kind, place, sub, used specs, facts, goal, terms with their width
+//   header, word or 0, kind, place, sub, used specs, facts, goal, terms with their width
 // Terms are numbered in the order of their first use, so the numbers of the generator do not
 // matter. Facts are listed from the newest to the oldest.
 type Claim struct {
@@ -97,6 +97,7 @@ func (c *Claim) Build(v const *VC, ob const *Obligation, specs const [][32]byte)
 	for i := u32(0); i < v.TermCount; i++ { c.number[i] = 0 }
 	h := const []byte(ClaimHeader)
 	for i := usize(0); i < len(h); i++ { c.u8(h[i]) }
+	if v.worded { c.u8(u8(v.lay.Word)) } else { c.u8(0) }
 	c.u8(ob.Kind)
 	c.u32(ob.Place)
 	c.u32(ob.Sub)

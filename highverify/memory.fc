@@ -631,7 +631,7 @@ func (x *Analysis) solveGroup(g const *highmir.Graph, f u32) {
 			// Its loops or recursive calls are not all recorded.
 			if x.Funcs[h].Why == WhyTooLarge { fits = false; break }
 			x.layout(g, h)
-			if !x.W.vc.Generate(g, h) || w.full { fits = false; break }
+			if !x.W.vc.Generate(g, x.Lay, h) || w.full { fits = false; break }
 			x.collect(g, h)
 			for k := usize(0); k < w.itemCnt; k++ {
 				it := &w.items[k]

@@ -1,0 +1,95 @@
+package words_test with Globals
+
+// One graph for targets with words of 16, 32 and 64 bits.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var g highmir.Graph
+var p highmir.Parser
+var chk highmir.Check
+var w highverify.Work
+var an highverify.Analysis
+var rep highverify.Report
+var mem store.Memory
+var it highmir.Interp
+
+const Budget u32 = 20000
+
+func stored(text const []byte) bool {
+	mem.Init()
+	if !highmir.Parse(text, &g, &p) || !highmir.Validate(&g, &chk) { return false }
+	_, e := store.PublishGraph[store.Memory](&mem, &w.St, &g, const []byte("t"))
+	return e == store.Ok
+}
+
+const plus30000 = "func @f(%0: {usize | ult(self, 40000)}) -> usize {\n  %1: usize = const 30000\n  %2: usize = add.trap %0, %1\n  ret %2\n}\n"
+
+// A proof is for one word: 39999 + 30000 fits in 32 bits and not in 16.
+func TestProofsNameTheWord(t *testing.T) {
+	if !stored(const []byte(plus30000)) { t.Error("text"); return }
+	for i := u32(0); i < 3; i++ {
+		lay := highmir.Words(u32(64) >> i)
+		for again := u32(0); again < 2; again++ {
+			if !highverify.VerifyOne[store.Memory](&mem, &w, &g, lay, 0, Budget, &rep) || rep.Total != 1 { t.Error("verify"); return }
+			want := highverify.Proven
+			if i == 2 { want = highverify.Disproved }
+			if rep.Results[0].Status != want { t.Error("the answer depends on the word") }
+			if i < 2 && (again == 1) != (rep.Reused == 1) { t.Error("a proof is found again only for its own word") }
+			if i == 2 && rep.Results[0].Args[0] < 35536 { t.Error("the smallest counterexample in 16 bits") }
+		}
+	}
+	// Without a value of type usize one proof serves every target.
+	if !stored(const []byte("func @f(%0: {u16 | ult(self, 9)}) -> u16 {\n  %1: u16 = const 7\n  %2: u16 = add.trap %0, %1\n  ret %2\n}\n")) { t.Error("text"); return }
+	_ = highverify.VerifyOne[store.Memory](&mem, &w, &g, highmir.Words(64), 0, Budget, &rep)
+	_ = highverify.VerifyOne[store.Memory](&mem, &w, &g, highmir.Words(16), 0, Budget, &rep)
+	if rep.Reused != 1 { t.Error("the proof for u16 is the same") }
+}
+
+// The bound of a loop over usize ends at the word.
+func TestLoopsForEveryWord(t *testing.T) {
+	if !stored(const []byte("func @count(%0: usize) -> usize {\n  %1: usize = const 0\n  %2: usize = const 1\n  %3: usize = loop (%4: usize = %1) {\n    %5: bool = ult %4, %0\n    if %5 {\n      %6: usize = add.trap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n")) { t.Error("text"); return }
+	for i := u32(0); i < 3; i++ {
+		word := highmir.Words(u32(16) << i)
+		if !an.Run(&g, word, 0, Budget) { t.Error("run"); return }
+		if an.Loops[0].Status != highverify.Proven || an.Loops[0].Backs != highmir.Greatest(highmir.TUsize, word.Word) { t.Error("bound") }
+	}
+}
+
+var wider [32768]byte
+
+// The programs of the earlier stages with usize and isize. If everything is proven, no run
+// for the same word can trap behind the contract of the parameters.
+func TestSamplesForEveryWord(t *testing.T) {
+	var whole u32 = 0
+	for round := u32(0); round < 6; round++ {
+		ty := highmir.TUsize
+		if round >= 3 { ty = highmir.TIsize }
+		lay := highmir.Words(u32(16) << (round % 3))
+		for i := u32(0); i < samples.Count; i++ {
+			s := samples.Get(i)
+			n, ok := samples.Widen(const []byte(s.Text), ty, wider[:])
+			if !ok { continue }
+			if !stored(wider[:n]) { t.Error(s.Name); return }
+			f, _ := g.FindFunc(const []byte(s.Name))
+			_ = highverify.VerifyGraph[store.Memory](&mem, &w, &g, lay, Budget, &rep)
+			sure := rep.Complete && rep.Proven == rep.Total
+			if sure { whole++ }
+			top := highmir.Greatest(ty, lay.Word)
+			edge := [5]u64{0, 1, 7, top, top - 5}
+			for q := u32(0); q < 25; q++ {
+				args := [2]u64{edge[q%5], edge[q/5]}
+				np := g.Funcs[f].ParamCount
+				for p := u32(0); p < np; p++ { if g.Erase(g.TypeOf(g.Param(f, p))) == highmir.TBool { args[p] = args[p] & 1 } }
+				r := it.Run(&g, lay, f, args[:np], 100000)
+				if sure && r.Status == highmir.RunTrap && !(r.Trap == highmir.TrapParam && r.Func == f && r.Site == 0) { t.Error(s.Name); return }
+			}
+		}
+	}
+	if whole < 12 { t.Error("too few programs are proven") }
+}

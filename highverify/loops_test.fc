@@ -16,7 +16,7 @@ func analyse(t *testing.T, code string, root string, budget u32) u32 {
 	if !highmir.Parse(const []byte(code), &g, &p) { t.Error(string(p.Message())); t.Error(code); return 0 }
 	if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); t.Error(code); return 0 }
 	f, ok := g.FindFunc(const []byte(root))
-	if !ok || !an.Run(&g, f, budget) { t.Error("run") }
+	if !ok || !an.Run(&g, word, f, budget) { t.Error("run") }
 	return f
 }
 
@@ -47,7 +47,7 @@ func TestStrictAndLooseConditionAtTheLastNumber(t *testing.T) {
 	if x.Status != highverify.Disproved || x.ArgN != 1 || x.Args[0] != 255 { t.Error("i <= n does not end for n = 255") }
 	if an.Funcs[0].Status != highverify.Disproved || an.Funcs[0].Node != x.Node { t.Error("the function does not end either") }
 	args := [1]u64{u64(x.Args[0])}
-	if it.Run(&g, f, args[:], 100000).Status != highmir.RunEndless { t.Error("the interpreter must confirm it") }
+	if it.Run(&g, word, f, args[:], 100000).Status != highmir.RunEndless { t.Error("the interpreter must confirm it") }
 
 	_ = analyse(t, counting("{u8 | ult(self, 255)}", "0", "ule", "add.wrap", "1"), "count", Budget)
 	bounded(t, 255, true, 1)
@@ -89,7 +89,7 @@ func TestBoundsAgainstAllExecutions(t *testing.T) {
 			endless := false
 			for n := u64(0); n <= top[i]; n++ {
 				args := [1]u64{n}
-				r := it.Run(&g, 0, args[:], 100000)
+				r := it.Run(&g, word, 0, args[:], 100000)
 				if r.Status == highmir.RunEndless { endless = true } else if r.Value > worst { worst = r.Value }
 			}
 			x := an.Loops[0]
