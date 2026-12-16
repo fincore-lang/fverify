@@ -1,0 +1,374 @@
+package verify_test with Globals
+
+// Stage A0, point 3: a full table or an unknown call target must never look like a
+// proof. Each negative test has a positive partner just below the limit.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
+)
+
+var um ir.Module
+var uAnd verify.AndersenState
+var uVR verify.VRangeState
+var uSum verify.SummaryState
+var uTLA verify.TLABFSState
+var uJson [262144]byte
+
+func unkRet0(name string) u32 {
+	none := [0]u32{}
+	f := um.AddFunc(name, none[:], ir.TyVoid)
+	b := um.AddBlock(f, ir.HintNone)
+	um.EmitRet(b, 0)
+	return f
+}
+
+func unkJsonHas(want string) bool {
+	n := verify.EmitAuditJSON(&um, &uAnd, uJson[:])
+	w := const []byte(want)
+	for i := usize(0); i+len(w) <= n; i++ {
+		if ir.BytesEq(uJson[i:i+len(w)], w) { return true }
+	}
+	return false
+}
+
+// buildUnkCall: main() { slot := alloca; call target(slot) }, where the target is a
+// harmless function, an unknown function pointer or a function without a body.
+func buildUnkCall(kind u32) u32 {
+	um.Reset("unk_call", ir.LayoutX64())
+	p1 := [1]u32{ir.TyRawPtr}
+	var callee u32 = 0
+	if kind == 2 {
+		callee = um.AddFuncDecl("extern", p1[:], ir.TyVoid)
+	} else {
+		callee = um.AddFunc("harmless", p1[:], ir.TyVoid)
+		b := um.AddBlock(callee, ir.HintNone)
+		um.EmitRet(b, 0)
+	}
+	f := um.AddFunc("main", p1[:], ir.TyVoid)
+	b := um.AddBlock(f, ir.HintNone)
+	slot := um.NewVal(ir.TyRawPtr)
+	site := um.AddAllocSite(f, ir.TyI64, 1)
+	um.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: ir.TyI64, A: site})
+	args := [1]u32{slot}
+	if kind == 1 {
+		start := um.AddArg(slot)
+		um.Emit(b, ir.Inst{Op: ir.OpCallIndirect, TypeID: ir.TyVoid, A: um.FuncParamVal(f, 0), B: start, C: 1})
+	} else {
+		_ = um.EmitCall(b, callee, args[:], ir.TyVoid)
+	}
+	v := um.EmitConstInt(b, ir.TyI64, 1)
+	um.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: v})
+	um.EmitRet(b, 0)
+	return f
+}
+
+func TestUnknownIndirectTargetIsNotProven(t *testing.T) {
+	f := buildUnkCall(0)
+	verify.RunAll(&um, &uAnd, &uVR)
+	pos := verify.CaptureSnapshot(&um)
+	if !pos.IsFullyVerified() || um.Allocs[1].Tier != ir.Tier0Stack || um.UnknownCount != 0 {
+		t.Error("a call to a visible harmless function must be fully verified")
+	}
+	if (um.Insts[um.Blocks[um.Funcs[f].EntryBlock].InstStart].ProofFlags & ir.PFNoAlias) == 0 {
+		t.Error("the local slot must be proven unaliased in the positive case")
+	}
+
+	f = buildUnkCall(1)
+	verify.RunAll(&um, &uAnd, &uVR)
+	neg := verify.CaptureSnapshot(&um)
+	if um.Allocs[1].Tier == ir.Tier0Stack || (um.Allocs[1].Flags&ir.AFEscapesGlob) == 0 {
+		t.Error("an object passed to an unknown target must count as escaped")
+	}
+	for i := u32(0); i < um.InstCount; i++ {
+		if (um.Insts[i].ProofFlags & (ir.PFNoAlias | ir.PFUniqueOwner | ir.PFDataRaceFree)) != 0 {
+			t.Error("no alias proof may survive an unknown target")
+		}
+	}
+	if !um.HasUnknown(f, ir.UnkIndirectCall) || neg.IsFullyVerified() { t.Error("the unknown target must be registered") }
+	if (um.Funcs[f].CapMask & ir.CapUnsafe) == 0 || um.Funcs[f].IsPure { t.Error("an unknown target can use any capability") }
+	gate := verify.CheckDominationGate(pos, neg)
+	if gate.Passed || !gate.UnknownRegressed { t.Error("the gate must reject a new unknown fact") }
+	if !unkJsonHas("\"reason\": \"unknown target of an indirect call\"") { t.Error("the report must name the reason") }
+}
+
+func TestUnknownExternalCalleeIsNotProven(t *testing.T) {
+	f := buildUnkCall(2)
+	verify.RunAll(&um, &uAnd, &uVR)
+	s := verify.CaptureSnapshot(&um)
+	if um.Allocs[1].Tier == ir.Tier0Stack || !um.HasUnknown(f, ir.UnkExternalCall) || s.IsFullyVerified() {
+		t.Error("a callee without a body must not be treated as harmless")
+	}
+}
+
+func TestIndirectCallGetsCapabilitiesOfAddressTakenFunctions(t *testing.T) {
+	um.Reset("caps", ir.LayoutX64())
+	none := [0]u32{}
+	w := um.AddFunc("writer", none[:], ir.TyVoid)
+	wb := um.AddBlock(w, ir.HintNone)
+	trap := um.EmitConstInt(wb, ir.TyI64, 1)
+	start := um.AddArg(trap)
+	um.Emit(wb, ir.Inst{Op: ir.OpSyscall, TypeID: ir.TyI64, A: trap, B: start, C: 1})
+	um.EmitRet(wb, 0)
+	f := um.AddFunc("main", none[:], ir.TyVoid)
+	b := um.AddBlock(f, ir.HintNone)
+	fp := um.NewVal(ir.TyRawPtr)
+	um.Emit(b, ir.Inst{Op: ir.OpFuncAddr, Dst: fp, TypeID: ir.TyRawPtr, A: w})
+	um.Emit(b, ir.Inst{Op: ir.OpCallIndirect, TypeID: ir.TyVoid, A: fp})
+	um.EmitRet(b, 0)
+	verify.RunLinearAndTermination(&um)
+	if (um.Funcs[f].CapMask&ir.CapFS) == 0 || (um.Funcs[f].CapMask&ir.CapUnsafe) != 0 {
+		t.Error("the caller must get the capabilities of every address-taken function")
+	}
+}
+
+// buildUnkLinear allocates and frees n linear objects; the last one leaks when `leak`.
+func buildUnkLinear(n u32, leak bool) u32 {
+	um.Reset("lin", ir.LayoutX64())
+	none := [0]u32{}
+	f := um.AddFunc("f", none[:], ir.TyVoid)
+	b := um.AddBlock(f, ir.HintNone)
+	for i := u32(0); i < n; i++ {
+		p := um.NewVal(ir.TyRawPtr)
+		um.Emit(b, ir.Inst{Op: ir.OpAllocLinear, Dst: p, TypeID: ir.TyI64, A: um.AddAllocSite(f, ir.TyI64, 1)})
+		if !(leak && i+1 == n) { um.Emit(b, ir.Inst{Op: ir.OpDealloc, A: p}) }
+	}
+	um.EmitRet(b, 0)
+	return f
+}
+
+func TestFullLinearTableIsNotProven(t *testing.T) {
+	lim := u32(verify.MaxTrackedLin)
+	f := buildUnkLinear(lim, false)
+	verify.RunLinearAndTermination(&um)
+	if um.LinearBugs != 0 || um.UnknownCount != 0 { t.Error("a function at the limit must be decided") }
+	f = buildUnkLinear(lim, true)
+	verify.RunLinearAndTermination(&um)
+	if um.LinearBugs != 1 { t.Error("a leak at the limit must be found") }
+	f = buildUnkLinear(lim+1, true)
+	verify.RunLinearAndTermination(&um)
+	s := verify.CaptureSnapshot(&um)
+	if um.LinearBugs != 0 || !um.HasUnknown(f, ir.UnkLinearTable) || s.IsFullyVerified() {
+		t.Error("a leak beyond the limit must be reported as unknown, not as clean")
+	}
+}
+
+func TestFullAliasAndBorrowTablesAreNotProven(t *testing.T) {
+	for extra := u32(0); extra < 2; extra++ {
+		um.Reset("alias", ir.LayoutX64())
+		none := [0]u32{}
+		f := um.AddFunc("f", none[:], ir.TyVoid)
+		b := um.AddBlock(f, ir.HintNone)
+		p := um.NewVal(ir.TyRawPtr)
+		um.Emit(b, ir.Inst{Op: ir.OpAllocLinear, Dst: p, TypeID: ir.TyI64, A: um.AddAllocSite(f, ir.TyI64, 1)})
+		last := p
+		for i := u32(0); i < 8+extra; i++ {
+			last = um.NewVal(ir.TyRawPtr)
+			um.Emit(b, ir.Inst{Op: ir.OpCopy, Dst: last, TypeID: ir.TyRawPtr, A: p})
+		}
+		um.Emit(b, ir.Inst{Op: ir.OpDealloc, A: p})
+		um.Emit(b, ir.Inst{Op: ir.OpDealloc, A: last}) // double free through the last alias
+		um.EmitRet(b, 0)
+		verify.RunLinearAndTermination(&um)
+		if extra == 0 && (um.LinearBugs != 1 || um.UnknownCount != 0) { t.Error("the double free within the limit must be found") }
+		if extra == 1 && (um.LinearBugs != 0 || !um.HasUnknown(f, ir.UnkLinearAlias)) { t.Error("a lost alias must be reported as unknown") }
+
+		um.Reset("borrow", ir.LayoutX64())
+		ps := [1]u32{ir.TyRawPtr}
+		g := um.AddFunc("g", ps[:], ir.TyVoid)
+		c := um.AddBlock(g, ir.HintNone)
+		x := um.FuncParamVal(g, 0)
+		for i := u32(0); i < u32(verify.MaxBorrows)+extra; i++ {
+			r := um.NewVal(ir.TyRawPtr)
+			um.Emit(c, ir.Inst{Op: ir.OpBorrowMut, Dst: r, TypeID: ir.TyRawPtr, A: x, B: i + 1})
+			um.Emit(c, ir.Inst{Op: ir.OpEndBorrow, A: r, B: i + 1})
+		}
+		um.EmitRet(c, 0)
+		verify.RunLinearAndTermination(&um)
+		if um.HasUnknown(g, ir.UnkBorrowTable) != (extra == 1) { t.Error("only a borrow beyond the limit is unknown") }
+	}
+}
+
+func TestFullAllocSiteTableIsNotProven(t *testing.T) {
+	for extra := u32(0); extra < 2; extra++ {
+		um.Reset("sites", ir.LayoutX64())
+		none := [0]u32{}
+		f := um.AddFunc("f", none[:], ir.TyVoid)
+		b := um.AddBlock(f, ir.HintNone)
+		for i := u32(1); i < u32(ir.MaxAllocs)+extra; i++ {
+			p := um.NewVal(ir.TyRawPtr)
+			um.Emit(b, ir.Inst{Op: ir.OpAlloca, Dst: p, TypeID: ir.TyI64, A: um.AddAllocSite(f, ir.TyI64, 1)})
+		}
+		um.EmitRet(b, 0)
+		verify.SolveAndersen(&um, &uAnd)
+		if uAnd.AllocOverflow != (extra == 1) || um.HasUnknown(f, ir.UnkAllocTable) != (extra == 1) {
+			t.Error("only an allocation without a site is unknown")
+		}
+	}
+}
+
+// The copies are in reverse block order, so each pass moves the pointer one step.
+func buildUnkChain(n u32) u32 {
+	um.Reset("chain", ir.LayoutX64())
+	none := [0]u32{}
+	f := um.AddFunc("f", none[:], ir.TyRawPtr)
+	entry := um.AddBlock(f, ir.HintNone)
+	base := um.NewVal(ir.TyRawPtr)
+	for i := u32(0); i < n; i++ { _ = um.NewVal(ir.TyRawPtr) }
+	for i := u32(0); i < n; i++ { _ = um.AddBlock(f, ir.HintNone) }
+	um.Emit(entry, ir.Inst{Op: ir.OpAlloca, Dst: base, TypeID: ir.TyI64, A: um.AddAllocSite(f, ir.TyI64, 1)})
+	um.Emit(entry, ir.Inst{Op: ir.OpBr, A: entry + n})
+	for k := n; k > 0; k-- { // value base+k is defined in block entry+n+1-k
+		bid := entry + n + 1 - k
+		um.Emit(bid, ir.Inst{Op: ir.OpCopy, Dst: base + k, TypeID: ir.TyRawPtr, A: base + k - 1})
+		if k == n { um.EmitRet(bid, base+k) } else { um.Emit(bid, ir.Inst{Op: ir.OpBr, A: bid - 1}) }
+	}
+	return f
+}
+
+func TestAndersenWithoutFixedPointIsNotProven(t *testing.T) {
+	_ = buildUnkChain(20)
+	verify.SolveAndersen(&um, &uAnd)
+	if !uAnd.Converged || um.UnknownCount != 0 || (um.Allocs[1].Flags&ir.AFEscapesRet) == 0 { t.Error("the short chain must be decided: the slot escapes") }
+	_ = buildUnkChain(100)
+	verify.SolveAndersen(&um, &uAnd)
+	if uAnd.Converged { t.Error("the long chain must exceed the pass bound") }
+	if um.Allocs[1].Tier == ir.Tier0Stack || um.Insts[0].ProofFlags != 0 || !um.HasUnknown(0, ir.UnkNotConverged) {
+		t.Error("an unfinished fixed point must not give a stack tier or a proof")
+	}
+}
+
+func TestSummaryVerdictForUnknownTargets(t *testing.T) {
+	f := buildUnkCall(1)
+	_ = unkRet0("other")
+	// outer() calls main(p) directly.
+	p1 := [1]u32{ir.TyRawPtr}
+	o := um.AddFunc("outer", p1[:], ir.TyVoid)
+	ob := um.AddBlock(o, ir.HintNone)
+	args := [1]u32{um.FuncParamVal(o, 0)}
+	_ = um.EmitCall(ob, f, args[:], ir.TyVoid)
+	um.EmitRet(ob, 0)
+	var callIdx u32 = 0
+	for i := u32(0); i < um.InstCount; i++ {
+		if um.Insts[i].Op == ir.OpCallIndirect { callIdx = i }
+	}
+	uSum.ClearIndirectHints(&um)
+	verify.SolveSummaries(&um, &uSum)
+	v, why := uSum.Verdict(f)
+	vo, whyO := uSum.Verdict(o)
+	if v != verify.SumUnknown || why != ir.UnkIndirectCall { t.Error("the caller must be unknown because of the indirect call") }
+	if vo != verify.SumUnknown || whyO != ir.UnkCallee { t.Error("the unknown effect must reach the outer caller") }
+	if ok, _, _ := uSum.AllExact(&um); ok { t.Error("the module must not count as exact") }
+
+	// The complete target list makes the summary exact. CallerFi is wrong on purpose.
+	uSum.AddIndirectTarget(o, callIdx, 0)
+	verify.SolveSummaries(&um, &uSum)
+	if ok, _, _ := uSum.AllExact(&um); !ok { t.Error("a complete target list must give an exact summary") }
+
+	// A target outside the module must not disappear from the list.
+	uSum.AddIndirectTarget(f, callIdx, um.FuncCount+5)
+	verify.SolveSummaries(&um, &uSum)
+	if v2, _ := uSum.Verdict(f); v2 != verify.SumUnknown { t.Error("an invalid target must make the call unknown") }
+}
+
+func TestSummaryHintTableOverflowIsUnknown(t *testing.T) {
+	f := buildUnkCall(1)
+	var callIdx u32 = 0
+	for i := u32(0); i < um.InstCount; i++ {
+		if um.Insts[i].Op == ir.OpCallIndirect { callIdx = i }
+	}
+	uSum.ClearIndirectHints(&um)
+	for i := u32(0); i < u32(verify.MaxIndirectHint); i++ { uSum.AddIndirectTarget(f, 0, i) }
+	uSum.AddIndirectTarget(f, callIdx, 0)
+	verify.SolveSummaries(&um, &uSum)
+	if v, why := uSum.Verdict(f); v != verify.SumUnknown || why != ir.UnkIndirectCall { t.Error("a hint that did not fit must leave the call unknown") }
+}
+
+// Every caller calls the common leaves. Only the last caller also calls the last leaf,
+// which stores its parameter in a global. When that edge is lost, nothing makes the
+// solver visit the last leaf before its caller.
+func buildUnkEdges(callers u32, leaves u32) u32 {
+	um.Reset("edges", ir.LayoutX64())
+	g := um.AddGlobal("g", ir.TyRawPtr, ir.AddrGeneric, true, false)
+	p1 := [1]u32{ir.TyRawPtr}
+	for c := u32(0); c < callers; c++ {
+		f := um.AddFunc("caller", p1[:], ir.TyVoid)
+		b := um.AddBlock(f, ir.HintNone)
+		start := um.AddArg(um.FuncParamVal(f, 0))
+		for l := u32(0); l < leaves; l++ {
+			if l+1 == leaves && c+1 != callers { continue }
+			um.Emit(b, ir.Inst{Op: ir.OpCall, TypeID: ir.TyVoid, A: callers + l, B: start, C: 1})
+		}
+		um.EmitRet(b, 0)
+	}
+	for l := u32(0); l < leaves; l++ {
+		f := um.AddFunc("leaf", p1[:], ir.TyVoid)
+		b := um.AddBlock(f, ir.HintNone)
+		if l+1 == leaves {
+			ga := um.NewVal(ir.TyRawPtr)
+			um.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: ga, TypeID: ir.TyRawPtr, A: g})
+			um.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: ga, B: um.FuncParamVal(f, 0)})
+		}
+		um.EmitRet(b, 0)
+	}
+	return callers - 1
+}
+
+func TestSummaryEdgeTableOverflowIsConservative(t *testing.T) {
+	last := buildUnkEdges(4, 4)
+	uSum.ClearIndirectHints(&um)
+	verify.SolveSummaries(&um, &uSum)
+	if ok, _, _ := uSum.AllExact(&um); !ok || (uSum.Summaries[last].ParamEff[0]&verify.PE_EscGlobal) == 0 {
+		t.Error("the small graph must be exact and see the global store")
+	}
+	last = buildUnkEdges(200, 180) // 36000 edges > MaxCallEdges
+	uSum.ClearIndirectHints(&um)
+	verify.SolveSummaries(&um, &uSum)
+	v, why := uSum.Verdict(last)
+	if usize(uSum.EdgeCount) != verify.MaxCallEdges || !uSum.AnyBudgetHit { t.Error("the test must fill the edge table") }
+	if v != verify.SumConservative || why != ir.UnkEdgeTable { t.Error("a lost edge must give a conservative summary with a reason") }
+	if (uSum.Summaries[last].ParamEff[0] & verify.PE_EscGlobal) == 0 { t.Error("the global escape behind the lost edge must stay visible") }
+}
+
+func TestSummaryKeepsUnknownOriginOfHighReturnSlots(t *testing.T) {
+	um.Reset("rets", ir.LayoutX64())
+	p1 := [1]u32{ir.TyRawPtr}
+	f := um.AddFunc("f", p1[:], ir.TyVoid)
+	b := um.AddBlock(f, ir.HintNone)
+	u := um.NewVal(ir.TyRawPtr)
+	um.Emit(b, ir.Inst{Op: ir.OpCallIndirect, Dst: u, TypeID: ir.TyRawPtr, Aux: 1, A: um.FuncParamVal(f, 0)})
+	k := um.EmitConstInt(b, ir.TyI64, 0)
+	start := um.ArgCount
+	for r := u32(0); r < 10; r++ {
+		if r == 9 { _ = um.AddArg(u) } else { _ = um.AddArg(k) }
+	}
+	um.Emit(b, ir.Inst{Op: ir.OpReturn, Aux: 10, A: start, B: 10})
+	uSum.ClearIndirectHints(&um)
+	verify.SolveSummaries(&um, &uSum)
+	if (uSum.Summaries[f].RetOrigin[9] & verify.RO_Unknown) == 0 { t.Error("return slot 9 comes from an unknown callee") }
+}
+
+// step(s) = s + 1; inv(s) = s != bad.
+func TestStateBoundIsUnknownNotSafe(t *testing.T) {
+	um.Reset("tla", ir.LayoutX64())
+	ps := [1]u32{ir.TyI64}
+	st := um.AddFunc("step", ps[:], ir.TyI64)
+	b := um.AddBlock(st, ir.HintNone)
+	lim := um.EmitConstInt(b, ir.TyI64, 1500)
+	s0 := um.FuncParamVal(st, 0)
+	nx := um.EmitBin(b, ir.BinAdd, ir.TyI64, s0, um.EmitConstInt(b, ir.TyI64, 1))
+	sel := um.NewVal(ir.TyI64)
+	um.Emit(b, ir.Inst{Op: ir.OpSelect, Dst: sel, TypeID: ir.TyI64, A: um.EmitCmp(b, ir.CmpSLt, s0, lim), B: nx, C: s0})
+	um.EmitRet(b, sel)
+	inv := um.AddFunc("inv", ps[:], ir.TyBool)
+	ib := um.AddBlock(inv, ir.HintNone)
+	um.EmitRet(ib, um.EmitCmp(ib, ir.CmpNe, um.FuncParamVal(inv, 0), um.EmitConstInt(ib, ir.TyI64, 1400)))
+	acts := [1]u32{st}
+	far := verify.CheckStateMachineBFS(&um, &uTLA, 0, acts[:], inv, 1024)
+	if far.Safe || far.HasCounterex || !far.Unknown || far.Reason != ir.UnkStateBound {
+		t.Error("a violation behind the bound must be unknown, not safe")
+	}
+	near := verify.CheckStateMachineBFS(&um, &uTLA, 1401, acts[:], inv, 1024)
+	if !near.Safe || near.Unknown || near.StatesExplored != 100 { t.Error("a fully explored state space is safe") }
+}

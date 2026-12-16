@@ -29,7 +29,23 @@ func EmitAuditJSON(m const *ir.Module, andSt const *AndersenState, buf []byte) u
 	ir.BufAppendU64(buf, &pos, u64(m.TrustBoundaries))
 	ir.BufAppendStr(buf, &pos, ",\n    \"errors\": ")
 	ir.BufAppendU64(buf, &pos, u64(m.Strings.ErrorCount()))
-	ir.BufAppendStr(buf, &pos, "\n  },\n  \"memory_tiers\": {\n")
+	ir.BufAppendStr(buf, &pos, ",\n    \"unknowns\": ")
+	ir.BufAppendU64(buf, &pos, u64(m.UnknownCount))
+	ir.BufAppendStr(buf, &pos, "\n  },\n  \"unknown\": [")
+	for ui := u32(0); ui < m.UnknownCount && usize(ui) < ir.MaxUnknowns; ui++ {
+		u := m.Unknowns[ui]
+		if ui > 0 { ir.BufAppendStr(buf, &pos, ", ") }
+		ir.BufAppendStr(buf, &pos, "{\"func\": ")
+		ir.BufAppendU64(buf, &pos, u64(u.FuncID))
+		ir.BufAppendStr(buf, &pos, ", \"inst\": ")
+		ir.BufAppendU64(buf, &pos, u64(u.InstIdx))
+		ir.BufAppendStr(buf, &pos, ", \"pass\": \"")
+		ir.BufAppendStr(buf, &pos, ir.PassName(u.PassID))
+		ir.BufAppendStr(buf, &pos, "\", \"reason\": \"")
+		ir.BufAppendStr(buf, &pos, ir.UnknownReasonName(u.Reason))
+		ir.BufAppendStr(buf, &pos, "\"}")
+	}
+	ir.BufAppendStr(buf, &pos, "],\n  \"memory_tiers\": {\n")
 	ir.BufAppendStr(buf, &pos, "    \"tier0_stack\": ")
 	ir.BufAppendU64(buf, &pos, u64(andSt.Tier0Count))
 	ir.BufAppendStr(buf, &pos, ",\n    \"tier1_region\": ")

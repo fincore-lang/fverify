@@ -68,7 +68,15 @@ type FuncSummary struct {
 	RevisitCount      u16
 	Flags             u8 // bit 0 = HasUnknownEffect, bit 1 = MaySpawnFiber, bit 2 = BudgetExceeded, bit 3 = Converged
 	SCCSize           u16
+	Reason            u8 // ir.Unk*: the first reason why this summary is not exact, 0 = exact
 }
+
+// Verdict of a function summary.
+const (
+	SumExact        u8 = 0 // every effect was derived from the code
+	SumConservative u8 = 1 // a limit was reached; the summary assumes every effect
+	SumUnknown      u8 = 2 // the code calls something that the analysis cannot see
+)
 
 func (s const *FuncSummary) Equal(o const *FuncSummary) bool {
 	if (s.Flags & 7) != (o.Flags & 7) { return false }
@@ -116,7 +124,8 @@ type SummaryState struct {
 	AllConverged    bool
 	AnyBudgetHit    bool
 	BudgetFunc      u32
-	BudgetReason    u8 // 1=localVals, 2=localObjs, 3=workWords, 4=funcIter, 5=sccIter
+	BudgetReason    u8 // 1=localVals, 2=localObjs, 3=workWords, 4=funcIter, 5=sccIter, 6=callEdges
+	EdgeLost        [ir.MaxFuncs]bool // a call edge of this function did not fit in EdgeTo
 
 	// Optional caller-provided indirect/interface call targets (e.g. from Go type/RTA info)
 	IndirectHints   [MaxIndirectHint]IndirectTarget
@@ -164,6 +173,30 @@ type SummaryState struct {
 	ActiveInsts     [32768]u32         // compacted pointer-relevant InstIdx list for fast fixpoint
 }
 
+// Verdict says how far the summary of `fi` can be trusted, with the exact reason.
+func (st const *SummaryState) Verdict(fi u32) (u8, u8) {
+	if usize(fi) >= ir.MaxFuncs { return SumUnknown, ir.UnkEdgeTable }
+	s := &st.Summaries[fi]
+	if s.Reason == ir.UnkNone { return SumExact, ir.UnkNone }
+	if s.Reason == ir.UnkIndirectCall || s.Reason == ir.UnkExternalCall || s.Reason == ir.UnkCallee {
+		return SumUnknown, s.Reason
+	}
+	return SumConservative, s.Reason
+}
+
+// AllExact returns true when no function of `m` has a conservative or unknown summary.
+// Otherwise it returns the first such function and its reason.
+func (st const *SummaryState) AllExact(m const *ir.Module) (bool, u32, u8) {
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		if v, reason := st.Verdict(fi); v != SumExact { return false, fi, reason }
+	}
+	return true, 0, ir.UnkNone
+}
+
+func (s *FuncSummary) because(reason u8) {
+	if s.Reason == ir.UnkNone { s.Reason = reason }
+}
+
 func isPureScalarAllocType(tid u32) bool {
 	return tid >= ir.TyBool && tid <= ir.TyF64
 }
@@ -209,6 +242,7 @@ func (st *SummaryState) Reset(m const *ir.Module) {
 		st.EdgeHead[fi] = -1
 		st.FuncSCC[fi] = 0
 		st.HasSelfRec[fi] = false
+		st.EdgeLost[fi] = false
 	}
 	for v := u32(0); v < m.ValCount && usize(v) < ir.MaxVals; v++ {
 		st.ValToLocal[v] = -1
@@ -253,7 +287,7 @@ func (st *SummaryState) AddIndirectTarget(callerFi u32, instIdx u32, calleeFi u3
 }
 
 func (st *SummaryState) addEdge(from u32, to u32) {
-	if usize(from) >= ir.MaxFuncs || usize(to) >= ir.MaxFuncs || usize(st.EdgeCount) >= MaxCallEdges {
+	if usize(from) >= ir.MaxFuncs || usize(to) >= ir.MaxFuncs {
 		return
 	}
 	if from == to {
@@ -262,6 +296,12 @@ func (st *SummaryState) addEdge(from u32, to u32) {
 	// Deduplicate direct edges from `from`
 	for e := st.EdgeHead[from]; e >= 0; e = st.EdgeNext[usize(e)] {
 		if st.EdgeTo[usize(e)] == to { return }
+	}
+	if usize(st.EdgeCount) >= MaxCallEdges {
+		// Without this edge the SCC order can place `from` before `to`, and the summary
+		// of `to` would still be empty. analyzeFuncSummary gives `from` the top summary.
+		st.EdgeLost[from] = true
+		return
 	}
 	idx := st.EdgeCount
 	st.EdgeCount++
@@ -298,18 +338,16 @@ func buildCallGraphAndSCC(m const *ir.Module, st *SummaryState) {
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
 				ins := m.Insts[idx]
-				if ins.Op == ir.OpCall && ins.A < nF {
-					if !(usize(idx) < ir.MaxInsts && st.IndirectKnown[idx]) {
-						st.addEdge(fi, ins.A)
+				if ins.Op != ir.OpCall && ins.Op != ir.OpCallIndirect { continue }
+				if usize(idx) < ir.MaxInsts && st.IndirectKnown[idx] {
+					// The edge starts at the function that owns the call, whatever CallerFi says.
+					for hi := st.IndirectHead[idx]; hi >= 0; hi = st.IndirectNext[usize(hi)] {
+						if to := st.IndirectHints[usize(hi)].CalleeFi; to < nF { st.addEdge(fi, to) }
 					}
+				} else if ins.Op == ir.OpCall && ins.A < nF {
+					st.addEdge(fi, ins.A)
 				}
 			}
-		}
-	}
-	for hi := u32(0); hi < st.IndirectCount && usize(hi) < MaxIndirectHint; hi++ {
-		h := st.IndirectHints[hi]
-		if h.CallerFi < nF && h.CalleeFi < nF {
-			st.addEdge(h.CallerFi, h.CalleeFi)
 		}
 	}
 
@@ -429,6 +467,15 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		// External / declaration-only function: sound conservative summary
 		setConservativeTopSummary(&cur, fn.ParamCount)
 		cur.Flags |= 8 // Converged (as conservative top)
+		cur.because(ir.UnkExternalCall)
+		st.Summaries[fi] = cur
+		return !oldSum.Equal(&cur)
+	}
+	if st.EdgeLost[fi] {
+		setConservativeTopSummary(&cur, fn.ParamCount)
+		cur.because(ir.UnkEdgeTable)
+		st.AnyBudgetHit = true
+		if st.BudgetReason == 0 { st.BudgetFunc = fi; st.BudgetReason = 6 }
 		st.Summaries[fi] = cur
 		return !oldSum.Equal(&cur)
 	}
@@ -519,6 +566,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 	if usize(pCnt) > MaxSumParams {
 		pCnt = u32(MaxSumParams)
 		cur.Flags |= 1 // conservative HasUnknownEffect when param count exceeds MaxSumParams
+		cur.because(ir.UnkParamOrRet)
 	}
 	objCnt := ObjFirstP + pCnt
 	st.LocalObjKind[ObjGlobal] = 4; st.LocalSiteIdx[ObjGlobal] = -1; st.LocalSiteInst[ObjGlobal] = 0xFFFFFFFF
@@ -555,6 +603,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 	if budgetHit {
 		cleanupLocalVals()
 		setConservativeTopSummary(&cur, fn.ParamCount)
+		cur.because(ir.UnkLocalTable)
 		st.AnyBudgetHit = true
 		if st.BudgetReason == 0 { st.BudgetFunc = fi; st.BudgetReason = 1 }
 		st.Summaries[fi] = cur
@@ -750,6 +799,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 		setConservativeTopSummary(&cur, fn.ParamCount)
 		cur.LocalObjCount = u16(objCnt)
 		cur.WordStride = u16(stride)
+		cur.because(ir.UnkLocalTable)
 		st.AnyBudgetHit = true
 		if st.BudgetReason == 0 {
 			st.BudgetFunc = fi
@@ -827,6 +877,8 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				st.ValIsGlobAddr[lv] = true
 			} else if op == ir.OpConstBytes || op == ir.OpFuncAddr {
 				_ = wbSet(st.WorkBits[:], vb, ObjStatic)
+			} else if op == ir.OpClosureEnv || op == ir.OpContYield || op == ir.OpContResume || op == ir.OpDialectOp {
+				_ = wbSet(st.WorkBits[:], vb, ObjUnknown)
 			}
 		}
 	}
@@ -874,7 +926,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				if dlv, okD := localIdx(ins.Dst); okD && !(i32(dlv) == canonGlobIntVal && (op == ir.OpIndexAddr || op == ir.OpFieldAddr)) {
 					if _, okA := localIdx(ins.A); okA { keep = true }
 				}
-			} else if op == ir.OpFatMake || op == ir.OpSelect || op == ir.OpExtractField || op == ir.OpMemCopy || op == ir.OpZeroInit || op == ir.OpSyscall || op == ir.OpContStart || op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpReturn {
+			} else if op == ir.OpFatMake || op == ir.OpSelect || op == ir.OpExtractField || op == ir.OpInsertField || op == ir.OpDialectOp || op == ir.OpMemCopy || op == ir.OpZeroInit || op == ir.OpSyscall || op == ir.OpContStart || op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpReturn {
 				keep = true
 			} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
 				if alv, okA := localIdx(ins.A); okA {
@@ -992,6 +1044,16 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 						if cb, okC := valBase(ins.C); okC {
 							if wbUnion(st.WorkBits[:], db, cb, stride) { changed = true }
 						}
+					}
+				} else if op == ir.OpInsertField {
+					if db, okD := valBase(ins.Dst); okD {
+						if ab, okA := valBase(ins.A); okA && wbUnion(st.WorkBits[:], db, ab, stride) { changed = true }
+						if cb, okC := valBase(ins.C); okC && wbUnion(st.WorkBits[:], db, cb, stride) { changed = true }
+					}
+				} else if op == ir.OpDialectOp {
+					// A dialect op that is still here has no lowering, so its effect is unknown.
+					for ap := u32(0); ap < ins.C && ins.B+ap < m.ArgCount; ap++ {
+						if markEscFromVal(m.Args[ins.B+ap], SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
 					}
 				} else if op == ir.OpExtractField {
 					db, okD := valBase(ins.Dst)
@@ -1206,7 +1268,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					}
 				} else if op == ir.OpContStart {
 					cur.Flags |= 2 // MaySpawnFiber
-					if ins.Aux == 1 {
+					if ins.Aux == 1 || ins.Aux == 2 {
 						if markEscFromVal(ins.A, SE_EscFiber|SE_NonLIFO, 0, 0, false, false) { changed = true }
 						if markEscFromVal(ins.C, SE_EscFiber|SE_NonLIFO, 0, 0, false, false) { changed = true }
 					} else if ins.B != 0 {
@@ -1220,15 +1282,13 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					if usize(idx) < ir.MaxInsts && st.IndirectKnown[idx] {
 						for hi := st.IndirectHead[idx]; hi >= 0; hi = st.IndirectNext[usize(hi)] {
 							h := st.IndirectHints[usize(hi)]
-							if h.CalleeFi < m.FuncCount {
-								if tCnt < 32 {
-									targets[tCnt] = h.CalleeFi
-									tCnt++
-								} else {
-									unknownTarget = true
-									break
-								}
+							// A target outside the module, or more than 32 targets: unknown.
+							if h.CalleeFi >= m.FuncCount || tCnt >= 32 {
+								unknownTarget = true
+								break
 							}
+							targets[tCnt] = h.CalleeFi
+							tCnt++
 						}
 						if tCnt == 0 { unknownTarget = true }
 					} else if op == ir.OpCall {
@@ -1244,6 +1304,11 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					db, okD := valBase(ins.Dst)
 					if unknownTarget {
 						cur.Flags |= 1 // HasUnknownEffect
+						if op == ir.OpCall && !st.IndirectKnown[idx] { cur.because(ir.UnkExternalCall) } else { cur.because(ir.UnkIndirectCall) }
+						if op == ir.OpCallIndirect {
+							// The callee can also keep what the closure environment points to.
+							if markEscFromVal(ins.A, SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
+						}
 						for ap := u32(0); ap < ins.C && ins.B+ap < m.ArgCount; ap++ {
 							av := m.Args[ins.B+ap]
 							if markEscFromVal(av, SE_EscUnknown|SE_NonLIFO, 0, 0, false, false) { changed = true }
@@ -1270,6 +1335,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 						for ti := usize(0); ti < tCnt; ti++ {
 							cs := st.Summaries[targets[ti]]
 							if (cs.Flags & 1) != 0 && (cur.Flags & 1) == 0 { cur.Flags |= 1; changed = true }
+							if cs.Reason != ir.UnkNone { cur.because(ir.UnkCallee) }
 							if (cs.Flags & 2) != 0 && (cur.Flags & 2) == 0 { cur.Flags |= 2; changed = true }
 
 							// Apply per-parameter effects at THIS specific call site!
@@ -1374,6 +1440,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 					} else if ins.Aux >= 2 {
 						if usize(ins.B) > MaxSumRets && (cur.Flags&1) == 0 {
 							cur.Flags |= 1
+							cur.because(ir.UnkParamOrRet)
 							changed = true
 						}
 						for r := u32(0); r < ins.B && usize(r) < MaxSumRets && ins.A+r < m.ArgCount; r++ {
@@ -1429,6 +1496,7 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 
 	if !converged {
 		setConservativeTopSummary(&cur, fn.ParamCount)
+		cur.because(ir.UnkNotConverged)
 		st.AnyBudgetHit = true
 		st.AllConverged = false
 		if st.BudgetReason == 0 { st.BudgetFunc = fi; st.BudgetReason = 4 }
@@ -1473,11 +1541,11 @@ func analyzeFuncSummary(m const *ir.Module, st *SummaryState, fi u32, recordSite
 				}
 			} else if k == 5 {
 				for r := usize(0); r < MaxSumRets; r++ {
-					if (rm & (u8(1) << u8(r))) != 0 { cur.RetOrigin[r] |= RO_Static }
+					if (rm & (u16(1) << u8(r))) != 0 { cur.RetOrigin[r] |= RO_Static }
 				}
 			} else if k == 6 {
 				for r := usize(0); r < MaxSumRets; r++ {
-					if (rm & (u8(1) << u8(r))) != 0 { cur.RetOrigin[r] |= RO_Unknown }
+					if (rm & (u16(1) << u8(r))) != 0 { cur.RetOrigin[r] |= RO_Unknown }
 				}
 			}
 		}
@@ -1526,12 +1594,14 @@ func SolveSummaries(m const *ir.Module, st *SummaryState) {
 				for k := u32(0); k < cnt; k++ {
 					fi := st.SCCMembers[start+k]
 					setConservativeTopSummary(&st.Summaries[fi], m.Funcs[fi].ParamCount)
+					st.Summaries[fi].because(ir.UnkNotConverged)
 				}
 			}
 			// Final pass to record exact converged SiteSummary entries for the SCC!
 			for k := u32(0); k < cnt; k++ {
 				fi := st.SCCMembers[start+k]
 				_ = analyzeFuncSummary(m, st, fi, true)
+				if !sccConv { st.Summaries[fi].because(ir.UnkNotConverged) }
 			}
 		}
 	}

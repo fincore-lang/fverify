@@ -14,6 +14,7 @@ type AuditSnapshot struct {
 	GPUEligibleFuncs  u32
 	LineageEntries    u32
 	ProofSteps        u32
+	Unknowns          u32 // facts the analyses could not decide (ir.Module.UnknownCount)
 	ProofPathValid    bool
 	ComposedWitness   u64
 }
@@ -25,6 +26,7 @@ type GateResult struct {
 	TrustRegressed     bool
 	GPURegressed       bool
 	ProofPathBroken    bool
+	UnknownRegressed   bool
 }
 
 func CaptureSnapshot(m const *ir.Module) AuditSnapshot {
@@ -37,9 +39,16 @@ func CaptureSnapshot(m const *ir.Module) AuditSnapshot {
 		GPUEligibleFuncs:  m.GPUEligibleFuncs,
 		LineageEntries:    m.LineageCount,
 		ProofSteps:        pchk.StepCount,
+		Unknowns:          m.UnknownCount,
 		ProofPathValid:    pchk.Valid,
 		ComposedWitness:   pchk.ComposedWitness,
 	}
+}
+
+// IsFullyVerified is true only when nothing is wrong and nothing is undecided: no
+// errors, every assertion discharged, no trust boundary, no unknown fact, valid path.
+func (s const *AuditSnapshot) IsFullyVerified() bool {
+	return s.Errors == 0 && s.DischargedAsserts >= s.TotalAsserts && s.TrustBoundaries == 0 && s.Unknowns == 0 && s.ProofPathValid
 }
 
 func CheckDominationGate(baseline AuditSnapshot, current AuditSnapshot) GateResult {
@@ -58,6 +67,10 @@ func CheckDominationGate(baseline AuditSnapshot, current AuditSnapshot) GateResu
 	}
 	if current.GPUEligibleFuncs < baseline.GPUEligibleFuncs {
 		r.GPURegressed = true
+		r.Passed = false
+	}
+	if current.Unknowns > baseline.Unknowns {
+		r.UnknownRegressed = true
 		r.Passed = false
 	}
 	if !current.ProofPathValid {

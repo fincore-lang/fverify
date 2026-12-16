@@ -50,6 +50,8 @@ func RunRustHornProphecy(m *ir.Module) u32 {
 						lastPreLoadPtr[preCnt] = ins.A
 						lastPreLoadVal[preCnt] = ins.Dst
 						preCnt++
+					} else {
+						m.RecordUnknown(fi, idx, ir.PassProphecy, ir.UnkProphecyTable)
 					}
 					// If loading through an active mutable borrow, record its CurLoadV
 					for pi := usize(0); pi < pCnt; pi++ {
@@ -68,6 +70,8 @@ func RunRustHornProphecy(m *ir.Module) u32 {
 						CurLoadV:  curV,
 					}
 					pCnt++
+				} else if ins.Op == ir.OpBorrowMut && ins.Dst != 0 {
+					m.RecordUnknown(fi, idx, ir.PassProphecy, ir.UnkProphecyTable)
 				} else if ins.Op == ir.OpStore && ins.A != 0 && ins.B != 0 {
 					// Check if storing `curLoad + constK` or `curLoad - constK` through active BorrowMut!
 					for pi := usize(0); pi < pCnt; pi++ {

@@ -18,7 +18,9 @@ const (
 )
 
 type TLAModelResult struct {
-	Safe            bool
+	Safe            bool // the invariant holds in every reachable state
+	Unknown         bool // no counterexample, but not every reachable state was checked
+	Reason          u8   // ir.Unk*, set when Unknown
 	StatesExplored  u32
 	TransitionsRun  u32
 	HasCounterex    bool
@@ -113,9 +115,17 @@ func CheckStateMachineBFS(m const *ir.Module, st *TLABFSState, initState i64, ac
 			actArgs := [1]i64{curState}
 			actRes := st.VM.Run(m, actionFuncs[ai], actArgs[:], 2000)
 			res.TransitionsRun++
-			if !actRes.OK { continue }
+			if !actRes.OK {
+				// A trap disables the action. Exhausted fuel (code 5) says nothing about it.
+				if actRes.TrapCode == 5 { res.Unknown = true; res.Reason = ir.UnkNotConverged }
+				continue
+			}
 			nxt := actRes.IntVal
-			if st.markVisited(nxt) && qTail < usize(maxStates) {
+			if !st.markVisited(nxt) { continue }
+			if qTail >= usize(maxStates) {
+				res.Unknown = true
+				res.Reason = ir.UnkStateBound
+			} else {
 				st.QueueState[qTail] = nxt
 				st.ParentIdx[qTail] = i32(curIdx)
 				st.ActionTaken[qTail] = u32(ai)
@@ -123,5 +133,10 @@ func CheckStateMachineBFS(m const *ir.Module, st *TLABFSState, initState i64, ac
 			}
 		}
 	}
+	if qHead < qTail {
+		res.Unknown = true
+		res.Reason = ir.UnkStateBound
+	}
+	if res.Unknown { res.Safe = false }
 	return res
 }

@@ -24,6 +24,9 @@ func Ctz64(x u64) u32 {
 	return n
 }
 
+// Bit 0 of a PtsSet is not an allocation site (AllocID 0 is reserved). It stands for
+// memory outside the analysis: globals, memory owned by an unknown callee, untracked
+// allocations. GlobPts holds what that memory may point to.
 type PtsSet struct {
 	W [PtsWords]u64
 }
@@ -109,6 +112,8 @@ type AndersenState struct {
 	GlobPts        PtsSet
 	RetPts         [ir.MaxFuncs]PtsSet
 	GlobAddrVal    [ir.MaxVals]bool
+	RetEscapes     [ir.MaxFuncs]bool // an unknown caller receives the result
+	FiberPts       PtsSet            // objects passed to a fiber
 	ActiveWords    usize
 	PrevWords      usize
 	Tier0Count     u32
@@ -133,6 +138,7 @@ func (st *AndersenState) Reset(m const *ir.Module) {
 	st.ActiveWords = nw
 	st.PrevWords = nw
 	st.GlobPts.ClearN(clearW)
+	st.FiberPts.ClearN(clearW)
 	st.Tier0Count = 0
 	st.Tier1Count = 0
 	st.Tier2LinCnt = 0
@@ -152,6 +158,7 @@ func (st *AndersenState) Reset(m const *ir.Module) {
 	}
 	for i := u32(0); i < m.FuncCount && usize(i) < ir.MaxFuncs; i++ {
 		st.RetPts[i].ClearN(clearW)
+		st.RetEscapes[i] = false
 	}
 }
 
@@ -173,11 +180,15 @@ func (s const *PtsSet) FirstSetN(limit u32, nWords usize) u32 {
 	return 0
 }
 
+// propagateFieldPts adds everything reachable from `seed` through stored pointers.
+// Each pass that changes `seed` adds at least one of AllocCount bits, so it terminates
+// with the complete closure.
 func propagateFieldPts(m const *ir.Module, st const *AndersenState, seed *PtsSet) {
 	nw := st.ActiveWords
 	if nw == 0 || nw > PtsWords { nw = PtsWords }
-	for pass := u32(0); pass < 32; pass++ {
+	for pass := u32(0); pass < m.AllocCount+2; pass++ {
 		changed := false
+		if seed.Has(0) && seed.UnionFromN(&st.GlobPts, nw) { changed = true }
 		for wi := usize(0); wi < nw; wi++ {
 			w := seed.W[wi]
 			if wi == 0 { w &= ^u64(1) }
@@ -194,6 +205,78 @@ func propagateFieldPts(m const *ir.Module, st const *AndersenState, seed *PtsSet
 			break
 		}
 	}
+}
+
+// hasUnknownBody reports whether a direct call leaves the module.
+func hasUnknownBody(m const *ir.Module, fid u32) bool {
+	return fid >= m.FuncCount || m.Funcs[fid].BlockCount == 0
+}
+
+// seedUnknownMemory marks every value that can point to memory outside the analysis
+// and records why. Parameters count when a caller can be outside the direct call graph:
+// the function is exported, its address is taken, or no direct call reaches it.
+func seedUnknownMemory(m *ir.Module, st *AndersenState) {
+	var direct [ir.MaxFuncs]bool
+	var taken [ir.MaxFuncs]bool
+	for ri := u32(0); ri < m.GlobalRelocCount; ri++ {
+		r := m.GlobalRelocs[ri]
+		if r.Kind == ir.GRelocFunc && r.Target < m.FuncCount { taken[r.Target] = true }
+	}
+	tableFull := usize(m.AllocCount) >= ir.MaxAllocs
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			op := ins.Op
+			unknown := false
+			if op == ir.OpCall {
+				if hasUnknownBody(m, ins.A) {
+					unknown = true
+					m.RecordUnknown(blk.FuncID, idx, ir.PassAndersen, ir.UnkExternalCall)
+				} else {
+					direct[ins.A] = true
+				}
+			} else if op == ir.OpCallIndirect {
+				unknown = true
+				m.RecordUnknown(blk.FuncID, idx, ir.PassAndersen, ir.UnkIndirectCall)
+			} else if op == ir.OpFuncAddr && ins.A < m.FuncCount {
+				taken[ins.A] = true
+			} else if op == ir.OpContStart {
+				unknown = true
+				if ins.Aux == 0 && ins.A < m.FuncCount { taken[ins.A] = true }
+			} else if op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionAlloc {
+				site := ins.A
+				if op == ir.OpRegionAlloc { site = ins.C }
+				if site == 0 || site >= m.AllocCount {
+					unknown = true
+					if tableFull {
+						st.AllocOverflow = true
+						m.RecordUnknown(blk.FuncID, idx, ir.PassAndersen, ir.UnkAllocTable)
+					}
+				}
+			} else if op == ir.OpAddrGlobal || op == ir.OpClosureEnv || op == ir.OpContYield || op == ir.OpContResume ||
+				op == ir.OpSyscall || op == ir.OpSetJmp || op == ir.OpDialectOp || (op == ir.OpCast && ins.Aux == ir.CastIntToPtr) {
+				unknown = true
+			}
+			if unknown && ins.Dst != 0 { _ = st.ValPts[ins.Dst].Set(0) }
+		}
+	}
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 || (direct[fi] && !taken[fi] && !fn.IsExport) { continue }
+		for k := u32(0); k < fn.ParamCount; k++ {
+			pv := m.ParamVals[fn.ParamStart+k]
+			if pv != 0 { _ = st.ValPts[pv].Set(0) }
+		}
+		if taken[fi] || fn.IsExport { st.RetEscapes[fi] = true }
+	}
+}
+
+// escapeToUnknown records that memory outside the analysis may hold what `v` points to.
+func escapeToUnknown(m const *ir.Module, st *AndersenState, v u32, nw usize) bool {
+	if v == 0 || v >= m.ValCount { return false }
+	return st.GlobPts.UnionFromN(&st.ValPts[v], nw)
 }
 
 // SolveAndersen runs whole-program inclusion-based Andersen points-to fixed point,
@@ -227,6 +310,8 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 		}
 	}
 
+	seedUnknownMemory(m, st)
+
 	// 2. Bounded fixed-point inclusion constraint propagation (Layer-2 Total)
 	var iters u32 = 0
 	st.Converged = false
@@ -240,13 +325,16 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
 				if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr ||
-					op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData || op == ir.OpFatMeta || op == ir.OpExtractField {
+					op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData || op == ir.OpFatMeta || op == ir.OpExtractField || op == ir.OpInsertField {
 					if ins.Dst != 0 && ins.A != 0 {
 						if st.ValPts[ins.Dst].UnionFromN(&st.ValPts[ins.A], nw) { changed = true }
 						if st.GlobAddrVal[ins.A] && !st.GlobAddrVal[ins.Dst] {
 							st.GlobAddrVal[ins.Dst] = true
 							changed = true
 						}
+					}
+					if op == ir.OpInsertField && ins.Dst != 0 && ins.C != 0 {
+						if st.ValPts[ins.Dst].UnionFromN(&st.ValPts[ins.C], nw) { changed = true }
 					}
 					if op == ir.OpFatMake && ins.Dst != 0 && ins.B != 0 {
 						if st.ValPts[ins.Dst].UnionFromN(&st.ValPts[ins.B], nw) { changed = true }
@@ -269,7 +357,7 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 					if op == ir.OpCmpXchg { storeVal = ins.C }
 					if storeVal != 0 && !st.ValPts[storeVal].IsEmptyN(nw) {
 						// *ptr(A) = val => for each o in pts(A): field_pts(o) |= pts(val)
-						if st.GlobAddrVal[ins.A] {
+						if st.ValPts[ins.A].Has(0) {
 							if st.GlobPts.UnionFromN(&st.ValPts[storeVal], nw) { changed = true }
 						}
 						for wi := usize(0); wi < nw; wi++ {
@@ -284,8 +372,10 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 						}
 					}
 					if (op == ir.OpAtomicRMW || op == ir.OpCmpXchg) && ins.Dst != 0 {
-						if st.GlobAddrVal[ins.A] {
+						if st.ValPts[ins.A].Has(0) {
 							if st.ValPts[ins.Dst].UnionFromN(&st.GlobPts, nw) { changed = true }
+							if st.ValPts[ins.Dst].Set(0) { changed = true }
+						if st.ValPts[ins.Dst].Set(0) { changed = true }
 						}
 						for wi := usize(0); wi < nw; wi++ {
 							w := st.ValPts[ins.A].W[wi]
@@ -300,6 +390,19 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 					}
 				} else if op == ir.OpMemCopy && ins.A != 0 && ins.B != 0 {
 					// memcpy(dst=A, src=B): propagate FieldPts(src) -> FieldPts(dst) / GlobPts
+					if st.ValPts[ins.B].Has(0) {
+						for dwi := usize(0); dwi < nw; dwi++ {
+							dw := st.ValPts[ins.A].W[dwi]
+							if dwi == 0 { dw &= ^u64(1) }
+							for dstep := u32(0); dstep < 64 && dw != 0; dstep++ {
+								da := u32(dwi<<6) + Ctz64(dw)
+								dw &= dw - 1
+								if da >= m.AllocCount { break }
+								if st.FieldPts[da].UnionFromN(&st.GlobPts, nw) { changed = true }
+								if st.FieldPts[da].Set(0) { changed = true }
+							}
+						}
+					}
 					for swi := usize(0); swi < nw; swi++ {
 						sw := st.ValPts[ins.B].W[swi]
 						if swi == 0 { sw &= ^u64(1) }
@@ -308,7 +411,7 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 							sw &= sw - 1
 							if sb >= m.AllocCount { break }
 							if st.FieldPts[sb].IsEmptyN(nw) { continue }
-							if st.GlobAddrVal[ins.A] {
+							if st.ValPts[ins.A].Has(0) {
 								if st.GlobPts.UnionFromN(&st.FieldPts[sb], nw) { changed = true }
 							}
 							for dwi := usize(0); dwi < nw; dwi++ {
@@ -325,8 +428,9 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 					}
 				} else if (op == ir.OpLoad || op == ir.OpAtomicLoad) && ins.Dst != 0 && ins.A != 0 {
 					// dst = *ptr(A) => for each o in pts(A): pts(dst) |= field_pts(o)
-					if st.GlobAddrVal[ins.A] {
+					if st.ValPts[ins.A].Has(0) {
 						if st.ValPts[ins.Dst].UnionFromN(&st.GlobPts, nw) { changed = true }
+						if st.ValPts[ins.Dst].Set(0) { changed = true }
 					}
 					for wi := usize(0); wi < nw; wi++ {
 						w := st.ValPts[ins.A].W[wi]
@@ -347,6 +451,13 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 					} else if ins.Aux == 1 && ins.A != 0 {
 						if st.RetPts[fid].UnionFromN(&st.ValPts[ins.A], nw) { changed = true }
 					}
+				} else if op == ir.OpCallIndirect || op == ir.OpDialectOp || (op == ir.OpCall && hasUnknownBody(m, ins.A)) {
+					// The callee may keep every argument and return anything that escaped.
+					if op == ir.OpCallIndirect && escapeToUnknown(m, st, ins.A, nw) { changed = true }
+					for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+						if escapeToUnknown(m, st, m.Args[ins.B+k], nw) { changed = true }
+					}
+					if ins.Dst != 0 && st.ValPts[ins.Dst].UnionFromN(&st.GlobPts, nw) { changed = true }
 				} else if op == ir.OpCall && ins.A < m.FuncCount {
 					callee := m.Funcs[ins.A]
 					for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
@@ -360,20 +471,26 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 					if ins.Dst != 0 && st.ValPts[ins.Dst].UnionFromN(&st.RetPts[ins.A], nw) {
 						changed = true
 					}
-				} else if op == ir.OpContStart && ins.B != 0 {
+				} else if op == ir.OpContStart {
 					// Escapes across fiber/continuation boundary!
-					for wi := usize(0); wi < nw; wi++ {
-						w := st.ValPts[ins.B].W[wi]
-						if wi == 0 { w &= ^u64(1) }
-						for step := u32(0); step < 64 && w != 0; step++ {
-							a := u32(wi<<6) + Ctz64(w)
-							w &= w - 1
-							if a >= m.AllocCount { break }
-							m.Allocs[a].Flags |= ir.AFEscapesFiber
-						}
-					}
+					if ins.B != 0 && st.FiberPts.UnionFromN(&st.ValPts[ins.B], nw) { changed = true }
+					if ins.C != 0 && st.FiberPts.UnionFromN(&st.ValPts[ins.C], nw) { changed = true }
+					if ins.Aux != 0 && st.FiberPts.UnionFromN(&st.ValPts[ins.A], nw) { changed = true }
+					if st.GlobPts.UnionFromN(&st.FiberPts, nw) { changed = true }
+				} else if op == ir.OpContYield || op == ir.OpContResume || op == ir.OpLongJmp {
+					if op != ir.OpContResume && escapeToUnknown(m, st, ins.A, nw) { changed = true }
+					if escapeToUnknown(m, st, ins.B, nw) { changed = true }
+					if op == ir.OpContYield && ins.Aux == 1 && escapeToUnknown(m, st, ins.C, nw) { changed = true }
 				}
 			}
+		}
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			if st.RetEscapes[fi] && st.GlobPts.UnionFromN(&st.RetPts[fi], nw) { changed = true }
+		}
+		// A pointer that unknown code supplies can point to anything that escaped. The
+		// address of a global is the exception: it is exactly that global.
+		for v := u32(1); v < m.ValCount; v++ {
+			if (m.ValDefInst[v] == 0 || !st.GlobAddrVal[v]) && st.ValPts[v].Has(0) && st.ValPts[v].UnionFromN(&st.GlobPts, nw) { changed = true }
 		}
 		if !changed {
 			st.Converged = true
@@ -382,6 +499,17 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 	}
 	m.AndersenIters = iters
 
+	if !st.Converged {
+		// The points-to sets are incomplete. Treat every site as escaping and keep no proof.
+		m.RecordUnknown(0, 0, ir.PassAndersen, ir.UnkNotConverged)
+		for a := u32(1); a < m.AllocCount; a++ {
+			m.Allocs[a].Flags |= ir.AFEscapesRet | ir.AFEscapesGlob | ir.AFEscapesParam | ir.AFNonLIFO
+			m.Allocs[a].Tier = ir.Tier3Cycle
+			st.Tier3CycCnt++
+		}
+		return
+	}
+
 	// 3. Transitive FieldPts reachability for global, return, and parameter out-escapes
 	globReach := st.GlobPts
 	propagateFieldPts(m, st, &globReach)
@@ -389,6 +517,11 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 		if globReach.Has(a) {
 			m.Allocs[a].Flags |= ir.AFEscapesGlob | ir.AFNonLIFO
 		}
+	}
+	fiberReach := st.FiberPts
+	propagateFieldPts(m, st, &fiberReach)
+	for a := u32(1); a < m.AllocCount; a++ {
+		if fiberReach.Has(a) { m.Allocs[a].Flags |= ir.AFEscapesFiber }
 	}
 	for fi := u32(0); fi < m.FuncCount; fi++ {
 		fn := m.Funcs[fi]
@@ -493,7 +626,7 @@ func SolveAndersen(m *ir.Module, st *AndersenState) {
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			idx := blk.InstStart + ii
 			ins := m.Insts[idx]
-			if (ins.Op == ir.OpLoad || ins.Op == ir.OpStore) && ins.A != 0 {
+			if (ins.Op == ir.OpLoad || ins.Op == ir.OpStore) && ins.A != 0 && !st.ValPts[ins.A].Has(0) {
 				pc := st.ValPts[ins.A].PopCountN(nw)
 				if pc >= 1 {
 					m.AddProofFlags(blk.FuncID, idx, ir.PassAndersen, ir.PFNotNull)

@@ -48,12 +48,13 @@ func (lt const *LinearTrack) matchesVal(v u32) bool {
 	return false
 }
 
-func (lt *LinearTrack) addAlias(v u32) {
-	if v == 0 || lt.matchesVal(v) { return }
-	if lt.AliasCnt < len(lt.Aliases) {
-		lt.Aliases[lt.AliasCnt] = v
-		lt.AliasCnt++
-	}
+// addAlias returns false when the alias table is full and `v` is lost.
+func (lt *LinearTrack) addAlias(v u32) bool {
+	if v == 0 || lt.matchesVal(v) { return true }
+	if lt.AliasCnt >= len(lt.Aliases) { return false }
+	lt.Aliases[lt.AliasCnt] = v
+	lt.AliasCnt++
+	return true
 }
 
 func SyscallContractKind(trap i64) u8 {
@@ -117,12 +118,14 @@ func RunLinearAndTermination(m *ir.Module) {
 					if linCnt < MaxTrackedLin {
 						lins[linCnt] = LinearTrack{PtrVal: ins.Dst, AllocID: ins.A, Released: false, File: ins.File, Line: ins.Line}
 						linCnt++
+					} else {
+						m.RecordUnknown(fi, idx, ir.PassLinear, ir.UnkLinearTable)
 					}
 				} else if ins.Op == ir.OpCopy || ins.Op == ir.OpCast || ins.Op == ir.OpFatMake || ins.Op == ir.OpFieldAddr || ins.Op == ir.OpIndexAddr {
 					if ins.Dst != 0 {
 						for li := usize(0); li < linCnt; li++ {
 							if lins[li].matchesVal(ins.A) || (ins.Op == ir.OpFatMake && lins[li].matchesVal(ins.B)) {
-								lins[li].addAlias(ins.Dst)
+								if !lins[li].addAlias(ins.Dst) { m.RecordUnknown(fi, idx, ir.PassLinear, ir.UnkLinearAlias) }
 							}
 						}
 					}
@@ -130,7 +133,7 @@ func RunLinearAndTermination(m *ir.Module) {
 					if ins.Dst != 0 {
 						for li := usize(0); li < linCnt; li++ {
 							if lins[li].matchesVal(ins.B) || lins[li].matchesVal(ins.C) {
-								lins[li].addAlias(ins.Dst)
+								if !lins[li].addAlias(ins.Dst) { m.RecordUnknown(fi, idx, ir.PassLinear, ir.UnkLinearAlias) }
 							}
 						}
 					}
@@ -166,6 +169,8 @@ func RunLinearAndTermination(m *ir.Module) {
 						}
 						borCnt++
 						m.AddProofFlags(fi, idx, ir.PassLinear, ir.PFNoAlias)
+					} else {
+						m.RecordUnknown(fi, idx, ir.PassLinear, ir.UnkBorrowTable)
 					}
 				} else if ins.Op == ir.OpStore {
 					for bi2 := usize(0); bi2 < borCnt; bi2++ {
@@ -183,7 +188,7 @@ func RunLinearAndTermination(m *ir.Module) {
 					for li := usize(0); li < linCnt; li++ {
 						if lins[li].matchesVal(ins.B) {
 							if isLocalSlot {
-								lins[li].addAlias(ins.A)
+								if !lins[li].addAlias(ins.A) { m.RecordUnknown(fi, idx, ir.PassLinear, ir.UnkLinearAlias) }
 							} else {
 								lins[li].Released = true
 							}
@@ -193,7 +198,7 @@ func RunLinearAndTermination(m *ir.Module) {
 					if ins.Dst != 0 {
 						for li := usize(0); li < linCnt; li++ {
 							if lins[li].matchesVal(ins.A) {
-								lins[li].addAlias(ins.Dst)
+								if !lins[li].addAlias(ins.Dst) { m.RecordUnknown(fi, idx, ir.PassLinear, ir.UnkLinearAlias) }
 							}
 						}
 					}
@@ -284,22 +289,63 @@ func RunLinearAndTermination(m *ir.Module) {
 		}
 	}
 
-	// Propagate CapMask transitively along the call graph (fixed point)
-	for round := u32(0); round < 16; round++ {
+	// Propagate CapMask transitively along the call graph (fixed point). An indirect call
+	// can reach any function whose address is taken, so it gets the union of their masks.
+	// A callee without a body, or no candidate at all, can do anything: CapUnsafe.
+	var taken [ir.MaxFuncs]bool
+	anyTaken := false
+	for ri := u32(0); ri < m.GlobalRelocCount; ri++ {
+		r := m.GlobalRelocs[ri]
+		if r.Kind == ir.GRelocFunc && r.Target < m.FuncCount { taken[r.Target] = true; anyTaken = true }
+	}
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if (ins.Op == ir.OpFuncAddr || (ins.Op == ir.OpContStart && ins.Aux == 0)) && ins.A < m.FuncCount {
+				taken[ins.A] = true
+				anyTaken = true
+			}
+		}
+	}
+	// Every changing round adds at least one of the 32 mask bits to some function.
+	for round := u32(0); round < m.FuncCount*32+1; round++ {
 		changed := false
+		var indirectMask u32 = 0
+		if !anyTaken { indirectMask = ir.CapUnsafe }
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			if taken[fi] {
+				indirectMask |= m.Funcs[fi].CapMask
+				if m.Funcs[fi].BlockCount == 0 { indirectMask |= ir.CapUnsafe }
+			}
+		}
 		for bi := u32(1); bi < m.BlockCount; bi++ {
 			blk := m.Blocks[bi]
 			caller := blk.FuncID
 			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
-				if ins.Op == ir.OpCall && ins.A < m.FuncCount {
-					old := m.Funcs[caller].CapMask
-					nw := old | m.Funcs[ins.A].CapMask
-					if nw != old {
-						m.Funcs[caller].CapMask = nw
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				var add u32 = 0
+				if ins.Op == ir.OpCallIndirect {
+					add = indirectMask
+					m.Funcs[caller].IsPure = false
+					if round == 0 { m.RecordUnknown(caller, idx, ir.PassLinear, ir.UnkIndirectCall) }
+				} else if ins.Op == ir.OpCall {
+					if hasUnknownBody(m, ins.A) {
+						add = ir.CapUnsafe
 						m.Funcs[caller].IsPure = false
-						changed = true
+						if round == 0 { m.RecordUnknown(caller, idx, ir.PassLinear, ir.UnkExternalCall) }
+					} else {
+						add = m.Funcs[ins.A].CapMask
 					}
+				} else {
+					continue
+				}
+				old := m.Funcs[caller].CapMask
+				if (old | add) != old {
+					m.Funcs[caller].CapMask = old | add
+					m.Funcs[caller].IsPure = false
+					changed = true
 				}
 			}
 		}
