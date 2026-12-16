@@ -32,6 +32,7 @@ const (
 	maxPointers usize = 2048
 	setWords    usize = MaxObjects / 64
 	maxClauses  usize = 1024
+	maxStored   usize = 4096
 
 	Bytes usize = 0
 	Slots usize = 1 // number of objects
@@ -68,6 +69,7 @@ type item struct {
 	call  bool
 	rec   bool // a target is in the group of the function
 	held  bool // memory may hold an object of an earlier execution
+	fresh bool // when it runs, no object of an earlier execution is live
 	size  [2]u64 // of an allocation, or Retained of the targets outside the group
 	peak  [2]u64 // of the targets outside the group
 	req   [2]u64
@@ -102,6 +104,13 @@ type memWork struct {
 	items    [maxItems]item
 	itemCnt  usize
 	itemOf   [highmir.MaxNodes]u32 // item+1
+	stored   [maxStored]item // the items of all functions, for planner.fc
+	storedN  usize
+	from     [highmir.MaxFuncs]usize
+	fromN    [highmir.MaxFuncs]usize
+	leaders  [highmir.MaxFuncs]u32 // one function of each group, callees first
+	leaderN  usize
+	lost     [highmir.MaxFuncs]bool // the items are not complete
 	pos      [highmir.MaxNodes]u32
 	endPos   [highmir.MaxNodes]u32
 	loopOf   [highmir.MaxNodes]u32
@@ -391,6 +400,7 @@ func (x *Analysis) clausesOf(f u32) {
 			n := w.alive(i, at.pos, skip)
 			// During the call only the objects of earlier executions exist.
 			if i == q && at.call && at.exec != Endless { n = least(n, at.exec-1) }
+			if i == q { w.items[i].fresh = n == 0 || (!at.call && n == 1) }
 			if w.items[i].rec { c.groups = plus(c.groups, n) }
 			for d := usize(0); d < 2; d++ { c.own[d] = plus(c.own[d], times(n, w.items[i].size[d])) }
 			if !w.items[i].call {
@@ -535,6 +545,70 @@ func (x const *Analysis) BoundHolds(d usize, depth u32, p u64, r u64) bool {
 	return depth > 0 && depth <= 256
 }
 
+// candidate returns the smallest p and r that can satisfy the clauses.
+func (w const *memWork) candidate(d usize, depth u32) (u64, u64) {
+	var r u64 = 0
+	if d > 1 || depth == 0 { return Endless, Endless }
+	for i := usize(0); i < w.clauseCnt && i < maxClauses; i++ { if w.clauses[i].ret { r = most(r, w.clauses[i].own[d]) } }
+	var p u64 = r
+	for i := usize(0); i < w.clauseCnt && i < maxClauses; i++ {
+		c := &w.clauses[i]
+		if !c.ret { p = most(p, plus(c.own[d], times(c.groups, times(r, u64(depth)-1)))) }
+	}
+	return p, r
+}
+
+func (x *Analysis) store(h u32) {
+	w := &x.mem
+	w.from[h] = w.storedN
+	w.fromN[h] = 0
+	if w.storedN+w.itemCnt > maxStored { w.full = true; return }
+	for i := usize(0); i < w.itemCnt; i++ { w.stored[w.storedN] = w.items[i]; w.storedN++ }
+	w.fromN[h] = w.itemCnt
+}
+
+// Instances bounds the objects of allocation object `o` that are live at the same time in an
+// execution of `root`, with all its calls. It uses the clauses with weight 1 for `o`.
+func (x *Analysis) Instances(g const *highmir.Graph, root u32, o u32) u64 {
+	w := &x.mem
+	var peak [highmir.MaxFuncs]u64
+	var stay [highmir.MaxFuncs]u64
+	for q := usize(0); q < w.leaderN; q++ {
+		f := w.leaders[q]
+		var who [MaxGroup]u32
+		n, fits := x.group(g, f, &who)
+		w.clauseCnt = 0
+		for i := usize(0); i < n && fits; i++ {
+			h := who[i]
+			if w.lost[h] { fits = false; break }
+			x.layout(g, h)
+			w.itemCnt = w.fromN[h]
+			for k := usize(0); k < w.itemCnt && k < maxItems; k++ {
+				it := w.stored[w.from[h]+k]
+				it.size[Slots] = 0
+				it.peak[Slots] = 0
+				if !it.call && x.Rel.ObjectOf(it.node) == o { it.size[Slots] = 1 }
+				for c := u32(0); c < g.FuncCount && it.call; c++ {
+					if !x.target(it.node, c) || x.Rel.SameGroup(h, c) { continue }
+					it.size[Slots] = most(it.size[Slots], stay[c])
+					it.peak[Slots] = most(it.peak[Slots], peak[c])
+				}
+				w.items[k] = it
+			}
+			x.clausesOf(h)
+			if w.full { fits = false }
+		}
+		depth := x.Funcs[f].Depth
+		p, r := w.candidate(Slots, depth)
+		if !fits || p == Endless || !x.BoundHolds(Slots, depth, p, r) { p = Endless; r = Endless }
+		for i := usize(0); i < n; i++ {
+			peak[who[i]] = times(p, u64(depth))
+			stay[who[i]] = times(r, u64(depth))
+		}
+	}
+	return peak[root]
+}
+
 // solveGroup computes the memory of one recursive group, or of one function.
 func (x *Analysis) solveGroup(g const *highmir.Graph, f u32) {
 	var who [MaxGroup]u32
@@ -560,11 +634,14 @@ func (x *Analysis) solveGroup(g const *highmir.Graph, f u32) {
 				if !it.call { w.Sites[x.Rel.ObjectOf(it.node)] = SiteInfo{Known: true, Bytes: it.size[Bytes], Exec: it.exec, Reuse: true} }
 			}
 			x.clausesOf(h)
+			x.store(h)
 			c := x.costOf(g, g.Funcs[h].Body, highmir.MaxDepth)
 			for k := usize(0); k < 3; k++ { w.own[k] = most(w.own[k], c.all.sum[k]) }
 			if w.full { fits = false; break }
 		}
 	}
+	for i := usize(0); i < n; i++ { w.lost[who[i]] = !fits }
+	if w.leaderN < highmir.MaxFuncs { w.leaders[w.leaderN] = f; w.leaderN++ }
 	depth := x.Funcs[f].Depth
 	m.Status = Unknown
 	m.Why = w.why
@@ -574,13 +651,7 @@ func (x *Analysis) solveGroup(g const *highmir.Graph, f u32) {
 	if m.Why == WhyNone {
 		m.Status = Proven
 		for d := usize(0); d < 2; d++ {
-			var r u64 = 0
-			for i := usize(0); i < w.clauseCnt; i++ { if w.clauses[i].ret { r = most(r, w.clauses[i].own[d]) } }
-			var p u64 = r
-			for i := usize(0); i < w.clauseCnt; i++ {
-				c := &w.clauses[i]
-				if !c.ret { p = most(p, plus(c.own[d], times(c.groups, times(r, u64(depth)-1)))) }
-			}
+			p, r := w.candidate(d, depth)
 			if p == Endless || !x.BoundHolds(d, depth, p, r) { m.Status = Unknown; m.Why = WhyGrowth }
 			m.Peak[d] = times(p, u64(depth))
 			m.Retained[d] = times(r, u64(depth))
@@ -602,6 +673,9 @@ func (x *Analysis) solveGroup(g const *highmir.Graph, f u32) {
 // memory runs solveGroup for all functions in scope, callees first.
 func (x *Analysis) memory(g const *highmir.Graph) {
 	for o := usize(0); o < MaxObjects; o++ { x.mem.Sites[o] = SiteInfo{} }
+	x.mem.storedN = 0
+	x.mem.leaderN = 0
+	for f := u32(0); f < g.FuncCount; f++ { x.mem.lost[f] = true; x.mem.fromN[f] = 0 }
 	if !x.Rel.Complete {
 		for f := u32(0); f < g.FuncCount; f++ { x.Funcs[f].Mem = Memory{Status: Unknown, Why: WhyRelations, Peak: [2]u64{Endless, Endless}, Retained: [2]u64{Endless, Endless}, Requested: [2]u64{Endless, Endless}} }
 		return

@@ -1,0 +1,678 @@
+// Memory planner (`highverify/planner.fc`), stages A5.1 to A5.4.
+//
+// 1. Inventory: every allocation node that the root can reach, with its size and executions.
+// 2. Options: for each node all places, with storage and cost, or the reason of the refusal.
+// 3. Choice: one option for each node, so that the whole plan fits the target.
+//
+// An option needs proven facts. A frame or an arena needs that nothing outside its function can
+// reach the object at its end (Analysis.keep), and a slot is used again only if the earlier
+// object is dead. A pool needs a bound for live objects, and the release points of
+// fmir/highmir/owner.fc. Without a bound the node is refused, unless the target allows a full
+// pool to stop the program.
+//
+// A plan is compared as a whole: frames add up along calls, arenas along nested scopes, and
+// pools are static. Each reservation counts once: hidden caller storage counts in the caller.
+// The order of plans is: goal, the other number, then the options from left to right in the
+// order of their preference. So equal inputs give equal plans.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxPlanSites usize = 256
+	MaxOptions   usize = 12
+	SearchNodes  u32   = 20000
+	maxEdgesKept usize = 4096
+
+	GoalCost  u8 = 1 // fewest operations, then fewest bytes
+	GoalBytes u8 = 2
+
+	// Reasons against one option
+	RejNone      u8 = 0
+	RejResult    u8 = 1 // the result of the function can reach it
+	RejGlobal    u8 = 2 // a global cell can reach it
+	RejOutside   u8 = 3 // unknown code can reach it
+	RejArgument  u8 = 4 // an object of the caller can reach it
+	RejSlots     u8 = 5 // too many slots in a frame
+	RejGrowth    u8 = 6 // no bound for the objects
+	RejRecursive u8 = 7
+	RejIndirect  u8 = 8 // the function is called through a value
+	RejNoCaller  u8 = 9 // the caller is outside the graph
+	RejMany      u8 = 10 // more than one object for one call
+	RejBusy      u8 = 11 // the caller calls again while the earlier result is live
+	RejArgs      u8 = 12 // no free argument registers
+	RejOwner     u8 = 13 // a second owner
+	RejCycle     u8 = 14 // counting never frees a cycle
+	RejCount     u8 = 15 // the counter is too narrow
+	RejSize      u8 = 16 // larger than a reference can address
+	RejStays     u8 = 17 // nothing stays after the call; the own frame is enough
+	// Reasons against a plan
+	RejStack     u8 = 20
+	RejArena     u8 = 21
+	RejStatic    u8 = 22
+	RejTotal     u8 = 23
+	RejNested    u8 = 24 // an inner arena would end before an object of the outer one
+	RejHolder    u8 = 25 // a field that does not end by dropping holds a pool object
+	RejDepth     u8 = 26 // the stack has no bound
+	rejCount     usize = 27
+
+	PlanOk      u8 = 1
+	PlanRefused u8 = 2
+	PlanUnknown u8 = 3 // the analysis is not complete, or the search ended early without a plan
+)
+
+// Target is the contract of a machine. Endless = no limit.
+type Target struct {
+	Stack     u64
+	Arena     u64
+	Static    u64
+	Total     u64
+	Goal      u8
+	MayStop   bool // a full pool, or a full counter, may stop the program
+	PoolSlots u32  // slots of a pool without a bound, with MayStop
+	CountMax  u32  // largest number of owners
+	FrameMax  u32  // largest number of slots for one node in a frame
+	ArgWords  u32  // argument registers
+	Cost      [6]u32 // operations of one allocation and its release, by place
+	ArenaUnit u32  // alignment of arena objects
+	ArenaPage u32  // the arena is a multiple of this, 0 = exact
+	ArenaHead u32  // bytes in front of the arena
+}
+
+func DefaultTarget() Target {
+	return Target{Stack: Endless, Arena: Endless, Static: Endless, Total: Endless, Goal: GoalCost, PoolSlots: 16, CountMax: 65535, FrameMax: 16, ArgWords: 8, Cost: [6]u32{0, 1, 2, 3, 8, 12}, ArenaUnit: 16}
+}
+
+type Option struct {
+	Place  u8
+	Scope  u32 // PlaceArena: function whose end frees it
+	Slots  u64
+	Why    u8 // RejNone: allowed
+	At     u32 // node of the reason, 0 = none
+	Stops  bool // it can stop the program when the storage is full
+	Cost   u64
+}
+
+// PlanSite is one line of the inventory.
+type PlanSite struct {
+	Node    u32
+	Func    u32
+	Obj     u32
+	Bytes   u64
+	Stride  u32
+	Runs    u64 // executions in one execution of the root
+	Live    u64 // objects that are live at the same time
+	Owners  u64 // bound for the owners of one object
+	Options [MaxOptions]Option
+	OptionN u32
+	Chosen  u32 // index of the option
+}
+
+type holds struct {
+	from u32 // plan sites
+	to   u32
+}
+
+type Evaluation struct {
+	Ok     bool
+	Why    u8
+	Site   u32 // plan site of the reason
+	Stack  u64
+	Arena  u64 // with ArenaPage and ArenaHead
+	Static u64
+	Cost   u64
+	Region u64 // arena objects alone
+}
+
+type Planner struct {
+	Status   u8
+	Why      u8
+	Site     u32 // plan site without an option
+	Root     u32
+	Sites    [MaxPlanSites]PlanSite
+	SiteN    usize
+	Missing  u32 // reachable allocation nodes without an entry
+	Outside  u32 // nodes in functions that the root cannot reach
+	Best     Evaluation
+	Exact    bool // the search saw or excluded every plan
+	Looked   u32
+	Plans    u64 // product of the allowed options
+	Fitting  u32 // complete plans that fit, as far as they were looked at
+	Refused  [rejCount]u32 // plans and parts of plans by reason
+	Base     [highmir.MaxFuncs]u32 // bytes of a frame without objects; see fcodegen/memplan
+	Leaf     u32 // frames of the pool functions, which every function can call
+	arrays   [highmir.MaxFuncs]u64
+	cells    u64
+	siteOf   [MaxObjects]u32 // object -> plan site+1
+	runs     [highmir.MaxFuncs]u64 // work of inventory
+	edges    [maxEdgesKept]holds
+	edgeN    usize
+	own      highmir.Owner
+	double   [MaxObjects]u32 // node of a Retain event
+	pick     [MaxPlanSites]u32
+	cheapest [MaxPlanSites + 1]u64
+	frame    [highmir.MaxFuncs]u64
+	arena    [highmir.MaxFuncs]u64
+	high     [highmir.MaxFuncs]u64
+}
+
+func RejectText(why u8) string {
+	if why == RejNone { return "allowed" }
+	if why == RejResult { return "the result of the function can reach the object" }
+	if why == RejGlobal { return "a global cell can reach the object" }
+	if why == RejOutside { return "unknown code can reach the object" }
+	if why == RejArgument { return "an object of the caller can reach the object" }
+	if why == RejSlots { return "too many slots for a frame" }
+	if why == RejGrowth { return "the number of objects has no bound" }
+	if why == RejRecursive { return "the function is recursive" }
+	if why == RejIndirect { return "the function is called through a value" }
+	if why == RejNoCaller { return "the caller is outside the graph" }
+	if why == RejMany { return "one call can create several objects" }
+	if why == RejBusy { return "an earlier result is live when the function is called again" }
+	if why == RejArgs { return "no argument register is free for the address" }
+	if why == RejOwner { return "the object can have a second owner" }
+	if why == RejCycle { return "the object can be in a cycle, so its count never becomes 0" }
+	if why == RejCount { return "the counter is too narrow for the possible owners" }
+	if why == RejSize { return "the object is larger than 65535 bytes" }
+	if why == RejStays { return "the object does not stay after the call" }
+	if why == RejStack { return "the stack limit is exceeded" }
+	if why == RejArena { return "the arena limit is exceeded" }
+	if why == RejStatic { return "the limit of static memory is exceeded" }
+	if why == RejTotal { return "the limit of all memory is exceeded" }
+	if why == RejNested { return "an inner arena ends before the object" }
+	if why == RejHolder { return "a frame or an arena holds a pool object and does not release it" }
+	if why == RejDepth { return "the depth of the stack has no bound" }
+	return "unknown"
+}
+
+func PlaceName(p u8) string {
+	if p == highmir.PlaceFrame { return "frame" }
+	if p == highmir.PlaceCaller { return "caller frame" }
+	if p == highmir.PlaceArena { return "arena" }
+	if p == highmir.PlaceUnique { return "pool, one owner" }
+	if p == highmir.PlaceRC { return "pool, counted" }
+	return "none"
+}
+
+// whyStays tells why something can reach object `o` after function `f`.
+func (p *Planner) whyStays(x const *Analysis, f u32, o u32) u8 {
+	if !x.mem.keep[f].has(o) { return RejNone }
+	if x.Rel.EscapesToGlobal(o) { return RejGlobal }
+	if x.Rel.EscapesToUnknown(o) { return RejOutside }
+	if x.Rel.EscapesToResult(f, o) { return RejResult }
+	return RejArgument
+}
+
+// countRuns fills runs[h]: how many times `h` starts in one call of `s`.
+func (p *Planner) countRuns(g const *highmir.Graph, x const *Analysis, s u32) {
+	for h := u32(0); h < g.FuncCount; h++ { p.runs[h] = 0 }
+	p.runs[s] = 1
+	w := &x.mem
+	for q := w.leaderN; q > 0; q-- { // callers first
+		f := w.leaders[q-1]
+		var n u64 = 0
+		var many u64 = 0
+		for h := u32(0); h < g.FuncCount; h++ {
+			if !x.Rel.SameGroup(f, h) { continue }
+			n = plus(n, p.runs[h])
+			var calls u64 = 0
+			for k := usize(0); k < w.fromN[h]; k++ { if w.stored[w.from[h]+k].rec { calls = plus(calls, w.stored[w.from[h]+k].exec) } }
+			many = most(many, calls)
+		}
+		if n == 0 { continue }
+		// A recursive function runs once for each level, if a level has one recursive call.
+		if x.Funcs[f].Depth == 0 || many > 1 { n = Endless } else { n = times(n, u64(x.Funcs[f].Depth)) }
+		for h := u32(0); h < g.FuncCount; h++ {
+			if !x.Rel.SameGroup(f, h) { continue }
+			p.runs[h] = n
+			for k := usize(0); k < w.fromN[h]; k++ {
+				it := &w.stored[w.from[h]+k]
+				if !it.call { continue }
+				for c := u32(0); c < g.FuncCount; c++ {
+					if x.target(it.node, c) && !x.Rel.SameGroup(h, c) { p.runs[c] = plus(p.runs[c], times(n, it.exec)) }
+				}
+			}
+		}
+	}
+}
+
+func (p *Planner) option(s *PlanSite, o Option) {
+	if usize(s.OptionN) >= MaxOptions { return }
+	s.Options[s.OptionN] = o
+	s.OptionN++
+}
+
+// callerOption checks storage in the frame of the direct callers.
+func (p *Planner) callerOption(g const *highmir.Graph, x const *Analysis, s const *PlanSite, exec u64) Option {
+	r := Option{Place: highmir.PlaceCaller, Slots: 1}
+	f := s.Func
+	r.Why = RejStays
+	if p.whyStays(x, f, s.Obj) == RejNone { return r }
+	r.Why = RejNoCaller
+	if f == p.Root { return r }
+	r.Why = RejRecursive
+	if x.Funcs[f].Recursive { return r }
+	r.Why = RejMany
+	if exec > 1 { return r }
+	w := &x.mem
+	for h := u32(0); h < g.FuncCount; h++ {
+		if !x.Funcs[h].InScope { continue }
+		for k := usize(0); k < w.fromN[h]; k++ {
+			it := &w.stored[w.from[h]+k]
+			if !it.call || !x.target(it.node, f) { continue }
+			r.At = it.node
+			if g.Nodes[it.node].Op == highmir.NCallInd { r.Why = RejIndirect; return r }
+			if why := p.whyStays(x, h, s.Obj); why != RejNone { r.Why = why; return r }
+			if !it.fresh { r.Why = RejBusy; return r }
+		}
+	}
+	// Functions with a hidden parameter cannot be called through a value.
+	for id := u32(1); id < g.NodeCount; id++ {
+		if g.Nodes[id].Op == highmir.NFuncRef && g.Nodes[id].Callee == f { r.Why = RejIndirect; r.At = id; return r }
+	}
+	r.At = 0
+	r.Why = RejNone
+	return r
+}
+
+// owners bounds the references to one object: live values in all active calls, fields of live
+// objects, and global cells.
+func (p *Planner) owners(g const *highmir.Graph, x const *Analysis, o u32) u64 {
+	var n u64 = 0
+	for v := u32(1); v < g.ValueCount; v++ {
+		f := g.Values[v].Func
+		if g.TypeOf(v) != highmir.TRef || !x.Funcs[f].InScope || !x.Rel.PointsTo(v, o) { continue }
+		if x.Funcs[f].Depth == 0 { return Endless }
+		n = plus(n, u64(x.Funcs[f].Depth))
+	}
+	// A move and a loop can hold one more for a moment.
+	n = plus(n, 1)
+	for h := u32(0); h < x.Rel.ObjCount; h++ {
+		kind := x.Rel.ObjKind[h]
+		if kind == ObjFunc { continue }
+		holdsIt := false
+		for k := u32(0); k <= highmir.MaxFields && !holdsIt; k++ { holdsIt = x.Rel.May(RHeap, h, k, o) }
+		if !holdsIt { continue }
+		if kind == ObjUnknown { return Endless }
+		if kind == ObjCell { n = plus(n, 1); continue }
+		i := p.siteOf[h]
+		if i == 0 { return Endless }
+		n = plus(n, times(p.Sites[i-1].Live, u64(g.Nodes[p.Sites[i-1].Node].Imm)))
+	}
+	return n
+}
+
+// inventory collects the sites. It returns false if one is missing.
+func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
+	p.SiteN = 0
+	p.Missing = 0
+	p.Outside = 0
+	p.cells = 0
+	for o := usize(0); o < MaxObjects; o++ { p.siteOf[o] = 0; p.double[o] = 0 }
+	for f := u32(0); f < g.FuncCount; f++ { p.arrays[f] = 0 }
+	p.countRuns(g, x, p.Root)
+	for id := u32(1); id < g.NodeCount; id++ {
+		n := g.Nodes[id]
+		if (n.Op == highmir.NGlobalLoad || n.Op == highmir.NGlobalStore) && u64(n.Imm)*8+8 > p.cells { p.cells = u64(n.Imm)*8 + 8 }
+		if n.Op == highmir.NAlloc { f := g.Values[n.Dst].Func; p.arrays[f] += u64((g.Types[g.TypeOf(n.Dst)].Len+7) & ^u32(7)) }
+		if n.Op != highmir.NNewBuf && n.Op != highmir.NNewObj { continue }
+		f := g.Values[n.Dst].Func
+		if !x.Funcs[f].InScope { p.Outside++; continue }
+		o := x.Rel.ObjectOf(id)
+		info := x.Site(id)
+		if o == 0 || !info.Known || p.SiteN >= MaxPlanSites { p.Missing++; continue }
+		s := PlanSite{Node: id, Func: f, Obj: o, Bytes: info.Bytes, Runs: times(p.runs[f], info.Exec)}
+		if info.Bytes <= u64(highmir.MaxPayload) { s.Stride = (u32(info.Bytes) + 7) & ^u32(7) + highmir.ObjHeader }
+		p.Sites[p.SiteN] = s
+		p.SiteN++
+		p.siteOf[o] = u32(p.SiteN)
+	}
+	return p.Missing == 0
+}
+
+// options fills the options of all sites, in the order of preference.
+func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) bool {
+	for i := usize(0); i < p.SiteN; i++ { p.Sites[i].Live = x.Instances(g, p.Root, p.Sites[i].Obj) }
+	for v := u32(0); v < g.ValueCount; v++ { p.own.Managed[v] = g.TypeOf(v) == highmir.TRef }
+	for f := u32(0); f < g.FuncCount; f++ {
+		if !x.Funcs[f].InScope { continue }
+		if !p.own.Function(g, f) { return false }
+		for e := u32(1); e < p.own.EventN; e++ {
+			ev := p.own.Events[e]
+			if !ev.Retain { continue }
+			for i := usize(0); i < p.SiteN; i++ {
+				if p.double[p.Sites[i].Obj] == 0 && x.Rel.PointsTo(ev.Val, p.Sites[i].Obj) { p.double[p.Sites[i].Obj] = ev.Node }
+			}
+		}
+	}
+	for i := usize(0); i < p.SiteN; i++ {
+		s := &p.Sites[i]
+		s.OptionN = 0
+		s.Owners = p.owners(g, x, s.Obj)
+		info := x.Site(s.Node)
+		calls := least(s.Runs, 1048576)
+		if s.Bytes > u64(highmir.MaxPayload) {
+			p.option(s, Option{Place: highmir.PlaceFrame, Why: RejSize, At: s.Node})
+			continue
+		}
+		// Own frame
+		a := Option{Place: highmir.PlaceFrame, Slots: 1, Why: p.whyStays(x, s.Func, s.Obj)}
+		if !info.Reuse { a.Slots = info.Exec }
+		if a.Why == RejNone && a.Slots == Endless { a.Why = RejGrowth } else if a.Why == RejNone && a.Slots > u64(t.FrameMax) { a.Why = RejSlots }
+		if a.Slots == 0 { a.Slots = 1 } // it never runs
+		p.option(s, a)
+		p.option(s, p.callerOption(g, x, s, info.Exec))
+		// Arenas: the own function first
+		for q := u32(0); q <= g.FuncCount; q++ {
+			f := s.Func
+			if q > 0 { f = q - 1 }
+			if (q > 0 && f == s.Func) || !x.Funcs[f].InScope || !x.inTree(f, s.Func) { continue }
+			p.countRuns(g, x, f)
+			a = Option{Place: highmir.PlaceArena, Scope: f, Slots: times(p.runs[s.Func], info.Exec), Why: p.whyStays(x, f, s.Obj)}
+			if a.Why == RejNone && x.Funcs[f].Recursive { a.Why = RejRecursive }
+			if a.Why == RejNone && a.Slots == Endless { a.Why = RejGrowth }
+			// Keep room for both pools; other functions only if nothing excludes them.
+			if usize(s.OptionN)+3 > MaxOptions || (a.Why != RejNone && f != s.Func && f != p.Root) { continue }
+			p.option(s, a)
+		}
+		// Pools
+		for k := u8(0); k < 2; k++ {
+			a = Option{Place: highmir.PlaceUnique + k, Slots: s.Live}
+			if k == 0 && p.double[s.Obj] != 0 { a.Why = RejOwner; a.At = p.double[s.Obj] }
+			if x.Rel.InCycle(s.Obj) { a.Why = RejCycle }
+			if k == 1 && a.Why == RejNone && s.Owners > u64(t.CountMax) {
+				if t.MayStop { a.Stops = true } else { a.Why = RejCount }
+			}
+			if a.Slots == Endless {
+				if t.MayStop { a.Slots = u64(t.PoolSlots); a.Stops = true } else if a.Why == RejNone { a.Why = RejGrowth }
+			}
+			if a.Slots == 0 { a.Slots = 1 }
+			p.option(s, a)
+		}
+		for k := u32(0); k < s.OptionN; k++ { s.Options[k].Cost = times(calls, u64(t.Cost[s.Options[k].Place])) }
+	}
+	// Fields that hold objects
+	p.edgeN = 0
+	for i := u32(0); i < x.Rel.In.Rel.Tuples(); i++ {
+		rel, _, _ := x.Rel.In.Rel.Step(i, 0)
+		if rel != RHeap { continue }
+		a := p.siteOf[x.Rel.In.Rel.Column(i, 0)]
+		b := p.siteOf[x.Rel.In.Rel.Column(i, 2)]
+		if a == 0 || b == 0 { continue }
+		if p.edgeN >= maxEdgesKept { return false }
+		p.edges[p.edgeN] = holds{from: a - 1, to: b - 1}
+		p.edgeN++
+	}
+	return true
+}
+
+const unset u32 = 0xFFFFFFFF
+
+func pooled(place u8) bool { return place == highmir.PlaceUnique || place == highmir.PlaceRC }
+
+// deepest adds the largest sum of `own` along nested calls of the root. It also writes
+// Planner.high for each function.
+func (p *Planner) deepest(g const *highmir.Graph, x const *Analysis, own const *[highmir.MaxFuncs]u64) u64 {
+	w := &x.mem
+	for q := usize(0); q < w.leaderN; q++ {
+		f := w.leaders[q]
+		var mine u64 = 0
+		var below u64 = 0
+		for h := u32(0); h < g.FuncCount; h++ {
+			if x.Rel.SameGroup(f, h) { mine = most(mine, own[h]) } else if x.Rel.MayCall(f, h) { below = most(below, p.high[h]) }
+		}
+		depth := u64(x.Funcs[f].Depth)
+		if depth == 0 { mine = times(mine, Endless) } else { mine = times(mine, depth) }
+		for h := u32(0); h < g.FuncCount; h++ { if x.Rel.SameGroup(f, h) { p.high[h] = plus(mine, below) } }
+	}
+	return p.high[p.Root]
+}
+
+// Evaluate computes the numbers of a plan and checks the limits. pick[i] is the option of
+// site i; a missing choice (0xFFFFFFFF) counts as nothing, so a part of a plan that does not
+// fit has no completion that fits.
+func (p *Planner) Evaluate(g const *highmir.Graph, x const *Analysis, t const *Target, pick const []u32) Evaluation {
+	var e Evaluation
+	if len(pick) < p.SiteN { return e }
+	for f := u32(0); f < g.FuncCount; f++ {
+		p.frame[f] = plus(u64(p.Base[f]), p.arrays[f])
+		p.arena[f] = 0
+	}
+	w := &x.mem
+	e.Static = p.cells
+	pools := false
+	for i := usize(0); i < p.SiteN; i++ {
+		if pick[i] == unset { continue }
+		s := &p.Sites[i]
+		if pick[i] >= s.OptionN { return e }
+		o := s.Options[pick[i]]
+		e.Site = u32(i)
+		if o.Why != RejNone { e.Why = o.Why; return e }
+		e.Cost = plus(e.Cost, o.Cost)
+		bytes := times(o.Slots, u64(s.Stride))
+		if o.Place == highmir.PlaceFrame { p.frame[s.Func] = plus(p.frame[s.Func], bytes) } else if o.Place == highmir.PlaceCaller {
+			var words u32 = g.Funcs[s.Func].ParamCount
+			for k := usize(0); k < p.SiteN; k++ { if pick[k] != unset && p.Sites[k].Func == s.Func && p.Sites[k].Options[pick[k]].Place == highmir.PlaceCaller { words++ } }
+			if words > t.ArgWords { e.Why = RejArgs; return e }
+			for h := u32(0); h < g.FuncCount; h++ {
+				for k := usize(0); k < w.fromN[h]; k++ {
+					it := &w.stored[w.from[h]+k]
+					if it.call && x.Funcs[h].InScope && x.target(it.node, s.Func) { p.frame[h] = plus(p.frame[h], u64(s.Stride)) }
+				}
+			}
+		} else if o.Place == highmir.PlaceArena {
+			unit := u64(t.ArenaUnit)
+			if unit == 0 { unit = 8 }
+			p.arena[o.Scope] = plus(p.arena[o.Scope], times(o.Slots, (u64(s.Stride)+unit-1)/unit*unit))
+			// Another scope between this one and the allocation would free the object too early.
+			for k := usize(0); k < p.SiteN; k++ {
+				if pick[k] == unset || p.Sites[k].Options[pick[k]].Place != highmir.PlaceArena { continue }
+				in := p.Sites[k].Options[pick[k]].Scope
+				if in != o.Scope && x.Rel.MayCall(o.Scope, in) && x.inTree(in, s.Func) { e.Why = RejNested; return e }
+			}
+		} else { pools = true; e.Static = plus(e.Static, plus(bytes, u64(highmir.PoolHeader))) }
+	}
+	for i := usize(0); i < p.edgeN; i++ {
+		a := p.edges[i].from
+		b := p.edges[i].to
+		if pick[a] == unset || pick[b] == unset { continue }
+		if pooled(p.Sites[b].Options[pick[b]].Place) && !pooled(p.Sites[a].Options[pick[a]].Place) { e.Why = RejHolder; e.Site = b; return e }
+	}
+	e.Region = p.deepest(g, x, &p.arena)
+	e.Arena = e.Region
+	if e.Region > 0 && e.Region < Endless/2 {
+		page := u64(t.ArenaPage)
+		if page > 0 { e.Arena = (e.Region + page - 1) / page * page }
+		e.Arena += u64(t.ArenaHead)
+	}
+	e.Stack = p.deepest(g, x, &p.frame)
+	if pools { e.Stack = plus(e.Stack, u64(p.Leaf)) }
+	e.Why = RejNone
+	if e.Stack == Endless && (t.Stack != Endless || t.Total != Endless) { e.Why = RejDepth } else if e.Stack > t.Stack { e.Why = RejStack } else if e.Arena > t.Arena { e.Why = RejArena } else if e.Static > t.Static { e.Why = RejStatic } else if plus(plus(e.Stack, e.Arena), e.Static) > t.Total { e.Why = RejTotal }
+	e.Ok = e.Why == RejNone
+	return e
+}
+
+// StackOf returns the deepest stack for given frames.
+func (p *Planner) StackOf(g const *highmir.Graph, x const *Analysis, frames const *[highmir.MaxFuncs]u64) u64 { return p.deepest(g, x, frames) }
+
+// Better is the order of plans without the last rule (the first plan wins).
+func Better(t const *Target, a const *Evaluation, b const *Evaluation) bool {
+	if a.Ok != b.Ok { return a.Ok }
+	x := plus(plus(a.Stack, a.Arena), a.Static)
+	y := plus(plus(b.Stack, b.Arena), b.Static)
+	if t.Goal == GoalBytes {
+		if x != y { return x < y }
+		return a.Cost < b.Cost
+	}
+	if a.Cost != b.Cost { return a.Cost < b.Cost }
+	return x < y
+}
+
+// search tries the options in order. It leaves a part that does not fit, or that costs more
+// than the best plan. The first of equal plans wins.
+func (p *Planner) search(g const *highmir.Graph, x const *Analysis, t const *Target, i usize, cost u64, left usize) decreases(left) {
+	if p.Looked >= SearchNodes { p.Exact = false; return }
+	p.Looked++
+	if left == 0 || i >= p.SiteN {
+		e := p.Evaluate(g, x, t, p.pick[:p.SiteN])
+		if !e.Ok { p.Refused[e.Why]++; return }
+		p.Fitting++
+		if Better(t, &e, &p.Best) {
+			p.Best = e
+			for k := usize(0); k < p.SiteN; k++ { p.Sites[k].Chosen = p.pick[k] }
+		}
+		return
+	}
+	for k := u32(0); k < p.Sites[i].OptionN; k++ {
+		o := p.Sites[i].Options[k]
+		if o.Why != RejNone { continue }
+		c := plus(cost, o.Cost)
+		p.pick[i] = k
+		e := p.Evaluate(g, x, t, p.pick[:p.SiteN])
+		if !e.Ok { p.Refused[e.Why]++ } else {
+			// No completion can be below these numbers.
+			e.Cost = plus(c, p.cheapest[i+1])
+			if Better(t, &e, &p.Best) { p.search(g, x, t, i+1, c, left-1) }
+		}
+		p.pick[i] = unset
+	}
+}
+
+// Choose finds the best plan for the facts in `x`, which Analysis.Run computed for `root`.
+func (p *Planner) Choose(g const *highmir.Graph, x *Analysis, root u32, t const *Target) bool {
+	p.Root = root
+	p.Status = PlanUnknown
+	p.Why = RejNone
+	p.Site = 0
+	p.Best = Evaluation{}
+	p.Looked = 0
+	p.Fitting = 0
+	p.Exact = true
+	p.Plans = 1
+	for i := usize(0); i < rejCount; i++ { p.Refused[i] = 0 }
+	if !x.Rel.Complete || root >= g.FuncCount || x.Rel.CallsUnknown(root) { p.SiteN = 0; return false }
+	if !p.inventory(g, x) || !p.options(g, x, t) { return false }
+	for i := usize(0); i < p.SiteN; i++ {
+		var n u64 = 0
+		for k := u32(0); k < p.Sites[i].OptionN; k++ { if p.Sites[i].Options[k].Why == RejNone { n++ } }
+		p.Plans = times(p.Plans, n)
+		if n == 0 && p.Status != PlanRefused {
+			p.Status = PlanRefused
+			p.Site = u32(i)
+			// The last option is the weakest: its reason is what the program must change.
+			p.Why = p.Sites[i].Options[p.Sites[i].OptionN-1].Why
+		}
+		p.pick[i] = unset
+	}
+	if p.Status == PlanRefused { return false }
+	p.cheapest[p.SiteN] = 0
+	for i := p.SiteN; i > 0; i-- {
+		var c u64 = Endless
+		for k := u32(0); k < p.Sites[i-1].OptionN; k++ { if p.Sites[i-1].Options[k].Why == RejNone { c = least(c, p.Sites[i-1].Options[k].Cost) } }
+		p.cheapest[i-1] = plus(p.cheapest[i], c)
+	}
+	p.search(g, x, t, 0, 0, p.SiteN)
+	if p.Best.Ok { p.Status = PlanOk; return true }
+	if !p.Exact { return false }
+	p.Status = PlanRefused
+	for i := usize(0); i < rejCount; i++ { if p.Refused[i] > 0 && (p.Why == RejNone || p.Refused[i] > p.Refused[p.Why]) { p.Why = u8(i) } }
+	return false
+}
+
+// Write fills the plan for highmir.LowerPlanned.
+func (p const *Planner) Write(g const *highmir.Graph, x const *Analysis, t const *Target, out *highmir.Plan) bool {
+	out.Reset()
+	if p.Status != PlanOk { out.Active = false; return false }
+	out.CountMax = t.CountMax
+	if out.CountMax > 65535 { out.CountMax = 65535 }
+	for f := u32(0); f < g.FuncCount; f++ { out.Skip[f] = !x.Funcs[f].InScope }
+	for i := usize(0); i < p.SiteN; i++ {
+		s := &p.Sites[i]
+		o := s.Options[s.Chosen]
+		q := highmir.Placed{Node: s.Node, Func: s.Func, Place: o.Place, Slots: u32(o.Slots), Stride: s.Stride, Scope: o.Scope}
+		if o.Place == highmir.PlaceArena { out.Opens[o.Scope] = true }
+		if pooled(o.Place) {
+			bytes := times(o.Slots, u64(s.Stride)) + u64(highmir.PoolHeader)
+			// The header of an object has 16 bits for the offset of its pool.
+			if u64(out.PoolBytes)/8 > 65535 || u64(out.PoolBytes)+bytes > 0x7FFFFFFF { return false }
+			q.Pool = out.PoolBytes
+			out.PoolBytes += u32(bytes)
+			for v := u32(1); v < g.ValueCount; v++ { if g.TypeOf(v) == highmir.TRef && x.Rel.PointsTo(v, s.Obj) { out.Managed[v] = true } }
+		}
+		if !out.Put(q) { return false }
+	}
+	if p.Best.Region > 0x7FFFFFFF { return false }
+	out.ArenaBytes = u32(p.Best.Region)
+	return true
+}
+
+func line(out []byte, n *usize, a string, v u64) {
+	if *n+96 > len(out) { return }
+	ir.BufAppendStr(out, n, a)
+	if v == Endless { ir.BufAppendStr(out, n, "unbounded") } else { ir.BufAppendU64(out, n, v) }
+}
+
+// Report writes the inventory, the options in their order of preference with the reasons
+// against them, and the totals of the chosen plan.
+func (p const *Planner) Report(g const *highmir.Graph, out []byte) usize {
+	n := usize(0)
+	if p.Status == PlanOk { line(out, &n, "plan: ok, sites ", u64(p.SiteN)) } else {
+		line(out, &n, "plan: refused, site ", u64(p.Site))
+		ir.BufAppendStr(out, &n, ": ")
+		ir.BufAppendStr(out, &n, RejectText(p.Why))
+	}
+	line(out, &n, "\nmissing ", u64(p.Missing))
+	line(out, &n, ", outside the root ", u64(p.Outside))
+	line(out, &n, ", allowed combinations ", p.Plans)
+	line(out, &n, ", fitting plans seen ", u64(p.Fitting))
+	if p.Exact { ir.BufAppendStr(out, &n, ", complete search\n") } else { ir.BufAppendStr(out, &n, ", search limit reached\n") }
+	for i := usize(0); i < p.SiteN; i++ {
+		s := &p.Sites[i]
+		if n+256 > len(out) { return n }
+		line(out, &n, "site ", u64(i))
+		ir.BufAppendStr(out, &n, " @")
+		ir.BufAppendBytes(out, &n, g.Name(s.Func))
+		line(out, &n, " node ", u64(s.Node))
+		line(out, &n, " bytes ", s.Bytes)
+		line(out, &n, " runs ", s.Runs)
+		line(out, &n, " live ", s.Live)
+		ir.BufAppendStr(out, &n, "\n")
+		for k := u32(0); k < s.OptionN; k++ {
+			o := s.Options[k]
+			if n+256 > len(out) { return n }
+			if p.Status == PlanOk && k == s.Chosen { ir.BufAppendStr(out, &n, "  * ") } else { ir.BufAppendStr(out, &n, "    ") }
+			ir.BufAppendStr(out, &n, PlaceName(o.Place))
+			if o.Place == highmir.PlaceArena { ir.BufAppendStr(out, &n, " of @"); ir.BufAppendBytes(out, &n, g.Name(o.Scope)) }
+			if pooled(o.Place) { ir.BufAppendStr(out, &n, " in static memory") }
+			if o.Why != RejNone {
+				ir.BufAppendStr(out, &n, ": no, ")
+				ir.BufAppendStr(out, &n, RejectText(o.Why))
+				if o.At != 0 { line(out, &n, ", node ", u64(o.At)) }
+			} else {
+				line(out, &n, ": slots ", o.Slots)
+				line(out, &n, " cost ", o.Cost)
+				if o.Stops { ir.BufAppendStr(out, &n, ", can stop the program") }
+			}
+			ir.BufAppendStr(out, &n, "\n")
+		}
+	}
+	for i := usize(0); i < rejCount; i++ {
+		if p.Refused[i] == 0 { continue }
+		line(out, &n, "refused ", u64(p.Refused[i]))
+		ir.BufAppendStr(out, &n, ": ")
+		ir.BufAppendStr(out, &n, RejectText(u8(i)))
+		ir.BufAppendStr(out, &n, "\n")
+	}
+	if p.Status == PlanOk {
+		line(out, &n, "stack ", p.Best.Stack)
+		line(out, &n, " arena ", p.Best.Arena)
+		line(out, &n, " static ", p.Best.Static)
+		line(out, &n, " cost ", p.Best.Cost)
+		ir.BufAppendStr(out, &n, "\n")
+	}
+	return n
+}

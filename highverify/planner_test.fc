@@ -1,0 +1,395 @@
+package highverify_test with Globals
+
+// Stages A5.1 to A5.5. Every plan is lowered and compared with the High-MIR interpreter.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var pn highverify.Planner
+var plan highmir.Plan
+var vm eval.VM
+var leg highverify.LegacyWork
+var shadow ir.Module
+var report [16384]byte
+
+func target() highverify.Target { return highverify.DefaultTarget() }
+
+// planned analyses, chooses, lowers and validates. It returns false if there is no plan.
+func planned(t *testing.T, code string, root string, tg highverify.Target) bool {
+	f := analyse(t, code, root, Budget)
+	if !pn.Choose(&g, &an, f, &tg) { return false }
+	return lowered(t, &tg)
+}
+
+func lowered(t *testing.T, tg const *highverify.Target) bool {
+	if !pn.Write(&g, &an, tg, &plan) { t.Error("write"); return false }
+	if !highmir.LowerPlanned(&g, &plan, &m, &lw, "planned") { t.Error(lw.Error); return false }
+	vr, sr := ir.ValidateModuleStrict(&m, &ssa)
+	if !vr.OK || !sr.OK { t.Error("the Low-MIR of a plan must be strict"); }
+	return vr.OK && sr.OK
+}
+
+func poolWord(pool u32, k u32) u64 {
+	var v u64 = 0
+	at := vm.GlobAddrs[lw.Pools()] + pool + k*8
+	for i := u32(0); i < 8; i++ { v |= u64(vm.Mem[at+i]) << u64(i*8) }
+	return v
+}
+
+// same compares one execution. References have no common number, only nil or not nil.
+func same(t *testing.T, f u32, a u64, b u64) bool {
+	args := [2]u64{a, b}
+	low := [2]i64{i64(a), i64(b)}
+	n := g.Funcs[f].ParamCount
+	h := it.Run(&g, f, args[:n], 200000)
+	if h.Status == highmir.RunLimit { return true }
+	l := vm.Run(&m, f, low[:n], 20000000)
+	ok := false
+	if h.Status == highmir.RunTrap { ok = l.Trap && l.TrapCode == 3 } else if g.Funcs[f].Result == highmir.TRef { ok = l.OK && (l.IntVal == 0) == (h.Value == 0) } else { ok = l.OK && u64(l.IntVal) == h.Value }
+	if !ok { t.Error("the planned code differs from High-MIR"); return false }
+	if h.Status != highmir.RunOk { return true }
+	// Every pool slot that nothing can reach is free again.
+	var used u64 = 0
+	for i := u32(0); i < plan.SiteCnt; i++ {
+		s := plan.Sites[i]
+		if s.Place != highmir.PlaceUnique && s.Place != highmir.PlaceRC { continue }
+		used += poolWord(s.Pool, 2)
+		if poolWord(s.Pool, 3) > u64(s.Slots) { t.Error("more slots than planned"); return false }
+	}
+	var stays u64 = 0
+	for o := u32(0); o < it.Objects(); o++ {
+		node, kept := it.Object(o, g.Funcs[f].Result == highmir.TRef)
+		p := plan.SiteOf(node).Place
+		if kept && (p == highmir.PlaceUnique || p == highmir.PlaceRC) { stays++ }
+	}
+	if used != stays { t.Error("a slot was not returned"); return false }
+	return true
+}
+
+func allSame(t *testing.T, f u32, limA u64, limB u64) {
+	for a := u64(0); a <= limA; a++ { for b := u64(0); b <= limB; b++ { if !same(t, f, a, b) { return } } }
+}
+
+func placeOf(i usize) u8 { return pn.Sites[i].Options[pn.Sites[i].Chosen].Place }
+
+// option returns the reason for site `i` and a place; `in` is for arenas.
+func reason(i usize, place u8, in u32) u8 {
+	for k := u32(0); k < pn.Sites[i].OptionN; k++ {
+		o := pn.Sites[i].Options[k]
+		if o.Place == place && (place != highmir.PlaceArena || o.Scope == in) { return o.Why }
+	}
+	return 255
+}
+
+// only allows one place for all sites that have it, by its cost.
+func prefer(place u8) highverify.Target {
+	tg := target()
+	for i := usize(1); i < 6; i++ { tg.Cost[i] = 1000 }
+	tg.Cost[place] = 1
+	return tg
+}
+
+// Pair 1: a local buffer and a returned buffer.
+func TestLocalAndReturnedBuffer(t *testing.T) {
+	local := "func @f(%0: u8) -> u8 {\n  %1: ref = call @make(%0)\n  %2: u8 = const 3\n  %3: u8 = read %1[%2]\n  ret %3\n}\nfunc @make(%0: u8) -> ref {\n  %1: u8 = const 8\n  %2: ref = new_buf %1 x 1\n  %3: ref = new_buf %1 x 2\n  %4: u8 = const 3\n  write %2[%4], %0\n  write %3[%4], %0\n  %5: u8 = read %3[%4]\n  write %2[%4], %5\n  ret %2\n}\n"
+	if !planned(t, local, "f", target()) { t.Error("plan"); return }
+	if pn.SiteN != 2 || placeOf(0) != highmir.PlaceCaller || placeOf(1) != highmir.PlaceFrame { t.Error("caller frame and own frame") }
+	if reason(0, highmir.PlaceFrame, 0) != highverify.RejResult || reason(1, highmir.PlaceCaller, 0) != highverify.RejStays { t.Error("reasons") }
+	if pn.Best.Stack != 24+32 || pn.Best.Static != 0 || pn.Best.Arena != 0 { t.Error("each buffer counts once") }
+	allSame(t, 0, 255, 0)
+	// The root has no known caller.
+	_ = planned(t, local, "make", target())
+	if reason(0, highmir.PlaceCaller, 0) != highverify.RejNoCaller || placeOf(0) != highmir.PlaceUnique { t.Error("the result of the root") }
+	allSame(t, 1, 255, 0)
+}
+
+// Pair 2: temporary objects in an arena, and a pointer that leaves it.
+const temporary = "func @f(%0: {u8 | ule(self, 9)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = nil\n  %4: ref = loop (%5: u8 = %1, %6: ref = %3) {\n    %7: bool = ult %5, %0\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ref = new_obj 2\n    %9: ref = new_buf %2 x 5\n    write %9[%1], %5\n    store %8, 0, %6\n    store %8, 1, %9\n    %10: u8 = add.trap %5, %2\n    next %10, %8\n  }\n  %11: bool = eq %4, %3\n  if %11 {\n    ret %1\n  } else {\n    yield\n  }\n  %12: ref = load %4, 1\n  %13: u8 = read %12[%1]\n  ret %13\n}\n"
+
+func TestArenaAndEscapingPointer(t *testing.T) {
+	if !planned(t, temporary, "f", prefer(highmir.PlaceArena)) { t.Error("plan"); return }
+	if placeOf(0) != highmir.PlaceArena || placeOf(1) != highmir.PlaceArena || !plan.Opens[0] { t.Error("both in the arena") }
+	if pn.Best.Arena != 9*32+9*32 || m.RegionInitBytes != 4096 { t.Error("arena size") }
+	enter := 0
+	leave := 0
+	for i := u32(0); i < m.InstCount; i++ {
+		if m.Insts[i].Op == ir.OpRegionEnter { enter++ }
+		if m.Insts[i].Op == ir.OpRegionExit { leave++ }
+	}
+	if enter != 1 || leave != 2 { t.Error("one enter, and an exit for each return") }
+	allSame(t, 0, 10, 0)
+	_ = same(t, 0, 9, 0)
+	if vm.RegionDepth != 0 { t.Error("the arena must be closed") }
+	// The last buffer goes to a global cell, so it cannot be in the arena of @f. Its holders
+	// must release it, so they cannot be in the arena either. They form a list, which the
+	// analysis cannot tell from a cycle, so no place is left.
+	f := analyse(t, swap(temporary, "  %13: u8", "  global_store 0, %12\n  %13: u8"), "f", Budget)
+	tg := prefer(highmir.PlaceArena)
+	if pn.Choose(&g, &an, f, &tg) || pn.Why != highverify.RejHolder || reason(1, highmir.PlaceArena, 0) != highverify.RejGlobal || reason(0, highmir.PlaceRC, 0) != highverify.RejCycle { t.Error("the pointer leaves the arena") }
+	// Without the list the holders go to a pool too.
+	var b [4096]byte
+	n := join(b[:], swap(temporary, "    store %8, 0, %6\n", ""), "")
+	f = analyse(t, swap(string(b[:n]), "  %13: u8", "  global_store 0, %12\n  %13: u8"), "f", Budget)
+	if !pn.Choose(&g, &an, f, &tg) || placeOf(0) < highmir.PlaceUnique || placeOf(1) < highmir.PlaceUnique { t.Error("pools for both"); return }
+	if lowered(t, &tg) { allSame(t, 0, 10, 0) }
+}
+
+// Pair 3: one owner in a fixed pool, and a slot that is returned twice.
+const single = "func @f(%0: {u8 | ule(self, 20)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_buf %2 x 4\n  %4: ref = loop (%5: u8 = %1, %6: ref = %3) {\n    %7: bool = ult %5, %0\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ref = new_buf %2 x 4\n    %9: u8 = read %6[%1]\n    %10: u8 = add.wrap %9, %5\n    write %8[%1], %10\n    %11: u8 = add.trap %5, %2\n    next %11, %8\n  }\n  %12: u8 = read %4[%1]\n  ret %12\n}\n"
+
+func TestUniquePool(t *testing.T) {
+	if !planned(t, single, "f", prefer(highmir.PlaceUnique)) { t.Error("plan"); return }
+	s := plan.Sites[1]
+	if placeOf(1) != highmir.PlaceUnique || s.Slots != 2 || s.Stride != 24 { t.Error("two slots for 20 buffers") }
+	allSame(t, 0, 20, 0)
+	if poolWord(s.Pool, 3) != 2 || poolWord(s.Pool, 2) != 0 { t.Error("both slots were used and returned") }
+	// The same drop again, in place of the last store of its block, finds a free slot.
+	tampered := false
+	for b := u32(1); b < m.BlockCount && !tampered; b++ {
+		var drop u32 = 0
+		var store u32 = 0
+		for k := u32(0); k < m.Blocks[b].InstCount && m.Blocks[b].FuncID == 0; k++ {
+			i := m.Blocks[b].InstStart + k
+			if m.Insts[i].Op == ir.OpCall && m.Insts[i].A == lw.Drop() { drop = i; store = 0 }
+			if m.Insts[i].Op == ir.OpStore && drop != 0 { store = i }
+		}
+		if drop != 0 && store != 0 { m.Insts[store] = m.Insts[drop]; tampered = true }
+	}
+	low := [1]i64{3}
+	if r := vm.Run(&m, 0, low[:], 100000); !tampered || !r.Trap || r.TrapCode != 3 { t.Error("a slot that is returned twice must stop the program") }
+	// A second owner: the buffer stays in two carried values.
+	f := analyse(t, swap(single, "%10: u8 = add.wrap %9, %5\n", "%10: u8 = add.wrap %9, %5\n    global_store 0, %8\n"), "f", Budget)
+	tg := prefer(highmir.PlaceUnique)
+	_ = pn.Choose(&g, &an, f, &tg)
+	if reason(1, highmir.PlaceUnique, 0) != highverify.RejOwner || reason(1, highmir.PlaceRC, 0) != 0 { t.Error("two owners need a count") }
+}
+
+// Pair 4: a shared object with a counter.
+const shared = "func @f(%0: {u8 | ule(self, 6)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_buf %2 x 4\n  write %3[%1], %0\n  %4: ref = loop (%5: u8 = %1, %6: ref = %3) {\n    %7: bool = ult %5, %0\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ref = new_obj 2\n    store %8, 0, %3\n    store %8, 1, %3\n    global_store 0, %8\n    %9: u8 = add.trap %5, %2\n    next %9, %3\n  }\n  %10: ref = nil\n  global_store 0, %10\n  %11: u8 = read %3[%1]\n  ret %11\n}\n"
+
+func TestSharedPoolWithCounter(t *testing.T) {
+	tg := target()
+	if !planned(t, shared, "f", tg) { t.Error(highverify.RejectText(pn.Why)); return }
+	// The global cell is the only owner of each new object. The buffer has many owners.
+	if placeOf(1) != highmir.PlaceUnique || reason(0, highmir.PlaceUnique, 0) != highverify.RejOwner { t.Error("shared") }
+	allSame(t, 0, 7, 0)
+	// The width of the counter: 3 owners are too few, and the contract does not allow a stop.
+	f := analyse(t, shared, "f", Budget)
+	tg.CountMax = 3
+	tg.Cost = [6]u32{0, 1000, 1000, 1000, 1000, 1}
+	_ = pn.Choose(&g, &an, f, &tg)
+	if reason(0, highmir.PlaceRC, 0) != highverify.RejCount { t.Error("narrow counter") }
+	tg.MayStop = true
+	if !pn.Choose(&g, &an, f, &tg) || placeOf(0) != highmir.PlaceRC || !lowered(t, &tg) { t.Error("with permission to stop"); return }
+	low := [1]i64{5}
+	if r := vm.Run(&m, f, low[:], 1000000); !r.Trap || r.TrapCode != 3 { t.Error("the count must never wrap") }
+	low[0] = 0
+	if r := vm.Run(&m, f, low[:], 1000000); !r.OK { t.Error("few owners") }
+	// A pool that is too small for an unbounded number of objects stops when it is full.
+	f = analyse(t, keeping, "f", Budget)
+	tg = target()
+	if pn.Choose(&g, &an, f, &tg) || pn.Status != highverify.PlanRefused { t.Error("no bound") }
+	tg.MayStop = true
+	tg.PoolSlots = 2
+	low[0] = 9
+	for slots := u32(2); slots > 0; slots-- {
+		tg.PoolSlots = slots
+		if !pn.Choose(&g, &an, f, &tg) || !lowered(t, &tg) { t.Error("bounded pool"); return }
+		if o := pn.Sites[0].Options[pn.Sites[0].Chosen]; !o.Stops || o.Slots != u64(slots) { t.Error("the report must name the stop") }
+		// The cell still has the old buffer when the new one needs a slot.
+		r := vm.Run(&m, f, low[:], 1000000)
+		if slots == 2 && !r.OK { t.Error("two slots are enough") }
+		if slots == 1 && (!r.Trap || r.TrapCode != 3) { t.Error("the second buffer finds a full pool") }
+	}
+}
+
+// keeping stores each buffer in a global cell. The loop has no measure, so there is no bound.
+const keeping = "func @f(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  loop (%3: u8 = %1) {\n    %4: bool = eq %3, %0\n    if %4 {\n      break\n    } else {\n      yield\n    }\n    %5: ref = new_buf %2 x 8\n    global_store 0, %5\n    %6: u8 = add.wrap %3, %2\n    next %6\n  }\n  ret %0\n}\n"
+
+// Pair 5: a cycle in a common arena.
+const cycle = "func @f(%0: u8) -> u8 {\n  %1: ref = call @node(%0)\n  %2: ref = call @node(%0)\n  store %1, 0, %2\n  store %2, 0, %1\n  %3: ref = load %1, 0\n  %4: ref = load %3, 0\n  %5: bool = eq %4, %1\n  %6: u8 = if %5 {\n    yield %0\n  } else {\n    %7: u8 = const 0\n    yield %7\n  }\n  ret %6\n}\nfunc @node(%0: u8) -> ref {\n  %1: ref = new_obj 1\n  ret %1\n}\n"
+
+func TestCycleInACommonArena(t *testing.T) {
+	if !planned(t, cycle, "f", prefer(highmir.PlaceArena)) { t.Error(highverify.RejectText(pn.Why)); return }
+	if placeOf(0) != highmir.PlaceArena || pn.Sites[0].Options[pn.Sites[0].Chosen].Scope != 0 { t.Error("the arena of the common caller") }
+	if reason(0, highmir.PlaceArena, 1) != highverify.RejResult || reason(0, highmir.PlaceRC, 0) != highverify.RejCycle || reason(0, highmir.PlaceUnique, 0) != highverify.RejCycle { t.Error("reasons") }
+	allSame(t, 0, 255, 0)
+	// One external pointer, and no strategy is left.
+	f := analyse(t, swap(cycle, "  %3: ref = load", "  global_store 0, %1\n  %3: ref = load"), "f", Budget)
+	tg := target()
+	if pn.Choose(&g, &an, f, &tg) || pn.Status != highverify.PlanRefused || pn.Why != highverify.RejCycle || reason(0, highmir.PlaceArena, 0) != highverify.RejGlobal { t.Error("an external pointer excludes the arena") }
+}
+
+// Pair 6: memory that grows without a bound.
+func TestUnboundedRetentionIsRefused(t *testing.T) {
+	service := "func @f(%0: u8) -> u8 {\n  loop () {\n    %1: ref = new_buf %0 x 2\n    write %1[%0], %0\n    next\n  }\n  ret %0\n}\n"
+	f := analyse(t, service, "f", Budget)
+	tg := target()
+	if !pn.Choose(&g, &an, f, &tg) || placeOf(0) != highmir.PlaceFrame || reason(0, highmir.PlaceArena, 0) != highverify.RejGrowth { t.Error("constant memory is enough for an endless loop") }
+	f = analyse(t, swap(service, "    next", "    global_store 0, %1\n    next"), "f", Budget)
+	if pn.Choose(&g, &an, f, &tg) || pn.Status != highverify.PlanRefused || pn.Why != highverify.RejGrowth || pn.Site != 0 { t.Error("the report must name the node that grows") }
+	n := pn.Report(&g, report[:])
+	if !within2(report[:n], "plan: refused, site 0: the number of objects has no bound") { t.Error(string(report[:n])) }
+}
+
+func within2(a const []byte, w string) bool {
+	b := const []byte(w)
+	for i := usize(0); i+len(b) <= len(a); i++ { if ir.BytesEq(a[i:i+len(b)], b) { return true } }
+	return false
+}
+
+// The main test of A5.4: each buffer fits in the stack, but not both.
+const pair = "func @f(%0: {u8 | ule(self, 3)}) -> u8 {\n  %1: u8 = const 1\n  %2: ref = new_buf %1 x 200\n  %3: ref = new_buf %1 x 120\n  write %2[%0], %0\n  write %3[%0], %1\n  %4: u8 = read %2[%0]\n  %5: u8 = read %3[%0]\n  %6: u8 = add.trap %4, %5\n  ret %6\n}\n"
+
+func TestStackLimitChangesThePlan(t *testing.T) {
+	tg := target()
+	limits := [4]u64{400, 300, 150, 100}
+	wantA := [4]u8{highmir.PlaceFrame, highmir.PlaceFrame, highmir.PlaceArena, highmir.PlaceArena}
+	wantB := [4]u8{highmir.PlaceFrame, highmir.PlaceArena, highmir.PlaceFrame, highmir.PlaceArena}
+	for i := usize(0); i < 4; i++ {
+		tg.Stack = limits[i]
+		if !planned(t, pair, "f", tg) { t.Error("plan"); return }
+		if placeOf(0) != wantA[i] || placeOf(1) != wantB[i] || pn.Best.Stack > limits[i] { t.Error("the limit must move a buffer") }
+		allSame(t, 0, 4, 0) // the result does not change
+	}
+	if pn.Refused[highverify.RejStack] == 0 { t.Error("the report must count the plans over the limit") }
+	// No place is left.
+	tg.Arena = 0
+	tg.Static = 0
+	f := analyse(t, pair, "f", Budget)
+	if pn.Choose(&g, &an, f, &tg) || pn.Status != highverify.PlanRefused { t.Error("refused") }
+	tg.Stack = 300
+	if pn.Choose(&g, &an, f, &tg) || pn.Status != highverify.PlanRefused || pn.Refused[highverify.RejStack] == 0 { t.Error("both fit alone, but not together") }
+	// Fewest bytes: the total limit counts all kinds of memory.
+	tg = target()
+	tg.Total = 352
+	if !pn.Choose(&g, &an, f, &tg) || pn.Best.Stack != 352 { t.Error("total") }
+	tg.Total = 351
+	if pn.Choose(&g, &an, f, &tg) || pn.Why != highverify.RejTotal { t.Error("one byte less") }
+}
+
+// Every combination, in the order of the options, without the shortcuts of the search.
+func exhaustive(t *testing.T, tg const *highverify.Target) {
+	var pick [8]u32
+	var best [8]u32
+	var e highverify.Evaluation
+	if pn.SiteN > 8 || pn.Plans > 20000 { return }
+	for n := u64(0); n < 1000000; n++ {
+		x := pn.Evaluate(&g, &an, tg, pick[:pn.SiteN])
+		if x.Ok && highverify.Better(tg, &x, &e) { e = x; best = pick }
+		i := pn.SiteN
+		for i > 0 && pick[i-1]+1 >= pn.Sites[i-1].OptionN { pick[i-1] = 0; i-- }
+		if i == 0 { break }
+		pick[i-1]++
+	}
+	if e.Ok != (pn.Status == highverify.PlanOk) { t.Error("the search and the full list differ"); return }
+	if !e.Ok { return }
+	if e.Cost != pn.Best.Cost || e.Stack != pn.Best.Stack || e.Arena != pn.Best.Arena || e.Static != pn.Best.Static { t.Error("another best plan") }
+	for k := usize(0); k < pn.SiteN; k++ { if best[k] != pn.Sites[k].Chosen { t.Error("another plan for a tie") } }
+}
+
+func TestSearchAgainstAllPlans(t *testing.T) {
+	codes := [6]string{temporary, single, shared, cycle, pair, recursive}
+	names := [6]string{"f", "f", "f", "f", "f", "rec"}
+	stacks := [4]u64{highverify.Endless, 400, 200, 60}
+	for i := usize(0); i < 6; i++ {
+		f := analyse(t, codes[i], names[i], Budget)
+		for k := usize(0); k < 4; k++ {
+			for goal := highverify.GoalCost; goal <= highverify.GoalBytes; goal++ {
+				tg := target()
+				tg.Stack = stacks[k]
+				tg.Static = 900
+				tg.Goal = goal
+				_ = pn.Choose(&g, &an, f, &tg)
+				exhaustive(t, &tg)
+				n := pn.Report(&g, report[:])
+				_ = pn.Choose(&g, &an, f, &tg)
+				if pn.Report(&g, text[:]) != n || !ir.BytesEq(text[:n], report[:n]) { t.Error("equal inputs give equal reports") }
+			}
+		}
+	}
+}
+
+func TestInventoryAndOldTiers(t *testing.T) {
+	f := analyse(t, shared, "f", Budget)
+	tg := target()
+	_ = pn.Choose(&g, &an, f, &tg)
+	if pn.SiteN != 2 || pn.Missing != 0 || pn.Sites[0].Runs != 1 || pn.Sites[1].Runs != 6 { t.Error("inventory") }
+	if !highverify.Legacy(&g, &an, &pn, &shadow, &and, &leg) { t.Error("old analysis"); return }
+	if leg.Tiers[1].Tier != ir.Tier2RC || (leg.Tiers[1].Unsaid & highverify.NoOrigin) == 0 { t.Error("old tier of a global object") }
+	f = analyse(t, pair, "f", Budget)
+	_ = pn.Choose(&g, &an, f, &tg)
+	if !highverify.Legacy(&g, &an, &pn, &shadow, &and, &leg) || leg.Tiers[0].Tier != ir.Tier0Stack || leg.Tiers[1].Tier != ir.Tier0Stack { t.Error("local buffers") }
+	// Nodes that the root cannot reach are counted apart, and their code cannot run.
+	if !planned(t, cycle, "node", tg) || pn.SiteN != 1 || pn.Outside != 0 { t.Error("node alone") }
+	var b [4096]byte
+	n := join(b[:], pair, "func @dead() -> ref {\n  %0: ref = new_obj 1\n  ret %0\n}\n")
+	if !planned(t, string(b[:n]), "f", tg) || pn.SiteN != 2 || pn.Outside != 1 || !plan.Skip[1] { t.Error("a function outside the root") }
+	if r := vm.Run(&m, 1, const []i64(low0[:0]), 100); !r.Trap { t.Error("it has no plan") }
+}
+
+var low0 [1]i64
+
+// Random programs with every place as the cheapest one.
+func TestRandomPlansKeepTheBehaviour(t *testing.T) {
+	var chosen [6]u32
+	var refused u32 = 0
+	for round := u32(0); round < 80; round++ {
+		seed = round*7919 + 1
+		quiet = round%2 == 0
+		program()
+		if !an.Run(&g, 2, 2000) { t.Error("run"); return }
+		for place := highmir.PlaceFrame; place <= highmir.PlaceRC; place++ {
+			tg := prefer(place)
+			tg.Stack = 6000
+			tg.Arena = 12000
+			tg.Static = 12000
+			if !pn.Choose(&g, &an, 2, &tg) { refused++; continue }
+			if pn.SiteN <= 5 { exhaustive(t, &tg) }
+			if !lowered(t, &tg) { return }
+			for i := usize(0); i < pn.SiteN; i++ { chosen[placeOf(i)]++ }
+			for a := u64(0); a < 4; a++ {
+				if !same(t, 2, a*2, 0) {
+					n, _ := highmir.Print(&g, &pr, text[:])
+					t.Error(string(text[:n]))
+					n = pn.Report(&g, report[:])
+					t.Error(string(report[:n]))
+					return
+				}
+			}
+		}
+	}
+	if chosen[1] < 50 || chosen[2] < 5 || chosen[3] < 50 || chosen[4] < 20 || chosen[5] < 20 { t.Error("every place must be used") }
+}
+
+// Facts that decide how often one slot can be used. In each program a wrong answer gives two
+// live objects one slot, and the result changes.
+func TestLiveObjectsDoNotShareASlot(t *testing.T) {
+	// The earlier buffer is read after the next one exists: one frame slot is not enough.
+	if !planned(t, swap(single, "ule(self, 20)", "ule(self, 6)"), "f", prefer(highmir.PlaceFrame)) { t.Error("plan"); return }
+	if placeOf(1) != highmir.PlaceFrame || plan.Sites[1].Slots != 6 { t.Error("a slot for each buffer") }
+	allSame(t, 0, 6, 0)
+
+	// One call creates three buffers and returns the first one.
+	many := "func @f(%0: u8) -> u8 {\n  %1: ref = call @first(%0)\n  %2: u8 = const 0\n  %3: u8 = read %1[%2]\n  ret %3\n}\nfunc @first(%0: u8) -> ref {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: u8 = const 3\n  %4: ref = nil\n  %5: ref = loop (%6: u8 = %1, %7: ref = %4) {\n    %8: bool = ult %6, %3\n    if %8 {\n      yield\n    } else {\n      break %7\n    }\n    %9: ref = new_buf %2 x 8\n    %10: u8 = add.wrap %6, %0\n    write %9[%1], %10\n    %11: bool = eq %6, %1\n    %12: ref = if %11 {\n      yield %9\n    } else {\n      yield %7\n    }\n    %13: u8 = add.trap %6, %2\n    next %13, %12\n  }\n  ret %5\n}\n"
+	if !planned(t, many, "f", prefer(highmir.PlaceCaller)) || reason(0, highmir.PlaceCaller, 0) != highverify.RejMany { t.Error("several objects for one call") }
+	allSame(t, 0, 255, 0)
+
+	// The caller still has the earlier result when it calls again.
+	busy := "func @f(%0: {u8 | ule(self, 8)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_buf %2 x 8\n  %4: ref = loop (%5: u8 = %1, %6: ref = %3) {\n    %7: bool = ult %5, %0\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ref = call @make(%5)\n    %9: u8 = read %6[%1]\n    %10: u8 = read %8[%1]\n    %11: u8 = add.wrap %9, %10\n    write %8[%1], %11\n    %12: u8 = add.trap %5, %2\n    next %12, %8\n  }\n  %13: u8 = read %4[%1]\n  ret %13\n}\nfunc @make(%0: u8) -> ref {\n  %1: u8 = const 8\n  %2: u8 = const 0\n  %3: ref = new_buf %1 x 1\n  write %3[%2], %0\n  ret %3\n}\n"
+	if !planned(t, busy, "f", prefer(highmir.PlaceCaller)) || reason(1, highmir.PlaceCaller, 0) != highverify.RejBusy { t.Error("the earlier result is live") }
+	allSame(t, 0, 8, 0)
+
+	// @make returns one buffer and has a temporary one. If both functions open an arena, the
+	// inner one ends before the returned buffer is read.
+	nested := "func @f(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: ref = call @make(%0)\n  %3: ref = call @make(%1)\n  %4: u8 = read %2[%1]\n  ret %4\n}\nfunc @make(%0: u8) -> ref {\n  %1: u8 = const 8\n  %2: u8 = const 0\n  %3: ref = new_buf %1 x 1\n  write %3[%2], %0\n  %4: ref = new_buf %1 x 2\n  write %4[%2], %0\n  ret %3\n}\n"
+	f := analyse(t, nested, "f", Budget)
+	tg := prefer(highmir.PlaceArena)
+	if !pn.Choose(&g, &an, f, &tg) || placeOf(0) != highmir.PlaceArena || placeOf(1) != highmir.PlaceArena || pn.Sites[1].Options[pn.Sites[1].Chosen].Scope != 0 || pn.Refused[highverify.RejNested] == 0 { t.Error("both buffers belong to the outer arena") }
+	if lowered(t, &tg) { allSame(t, 0, 255, 0) }
+}

@@ -1,0 +1,122 @@
+// Adapter to the five tiers of verify.SolveAndersen (`highverify/legacy.fc`), stage A5.1.
+//
+// Legacy gives the same facts to the old analysis, as Low-MIR instructions, and keeps its
+// answer together with its version. A tier name is not a plan: Unsaid lists what it does not
+// say. The planner never reads the tier.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
+)
+
+const (
+	LegacyVersion = "verify.SolveAndersen.1"
+
+	// What a tier does not say
+	NoOrigin  u8 = 1  // where the memory of an arena or a pool comes from
+	NoRelease u8 = 2  // the event that gives the memory back
+	NoBound   u8 = 4  // how many objects are live at the same time
+	NoFrame   u8 = 8  // own frame or frame of the caller
+	NoCollect u8 = 16 // an algorithm that frees a cycle
+)
+
+type LegacyTier struct {
+	Tier   u8 // ir.Tier*, TierUnknown = no answer
+	Flags  u16
+	Unsaid u8
+}
+
+type LegacyWork struct {
+	Tiers [MaxPlanSites]LegacyTier // by plan site
+	Ok    bool
+	val   [highmir.MaxValues]u32
+	site  [MaxObjects]u32
+}
+
+func Unsaid(tier u8) u8 {
+	if tier == ir.Tier0Stack { return NoFrame | NoBound }
+	if tier == ir.Tier1Region { return NoOrigin | NoRelease | NoBound }
+	if tier == ir.Tier2Linear || tier == ir.Tier2RC { return NoOrigin | NoBound }
+	if tier == ir.Tier3Cycle { return NoOrigin | NoBound | NoCollect | NoRelease }
+	return 31
+}
+
+func (w *LegacyWork) of(m *ir.Module, v u32) u32 {
+	if w.val[v] == 0 { w.val[v] = m.NewVal(ir.TyI64) }
+	return w.val[v]
+}
+
+// Legacy runs the old analysis on the facts of `x`. `m` is overwritten.
+func Legacy(g const *highmir.Graph, x const *Analysis, p const *Planner, m *ir.Module, st *verify.AndersenState, w *LegacyWork) bool {
+	m.Reset("legacy", ir.LayoutX64())
+	w.Ok = false
+	for v := u32(0); v < g.ValueCount; v++ { w.val[v] = 0 }
+	for o := usize(0); o < MaxObjects; o++ { w.site[o] = 0 }
+	for i := usize(0); i < MaxPlanSites; i++ { w.Tiers[i] = LegacyTier{} }
+	cells := m.AddGlobal("cells", m.Types.InternArray(ir.TyI64, highmir.MaxGlobals), ir.AddrGeneric, true, false)
+	for f := u32(0); f < g.FuncCount; f++ {
+		var tys [64]u32
+		n := g.Funcs[f].ParamCount
+		if n > 64 { return false }
+		for k := u32(0); k < n; k++ { tys[k] = ir.TyI64 }
+		if m.AddFunc(string(g.Name(f)), tys[:n], ir.TyI64) != f { return false }
+		for k := u32(0); k < n; k++ { w.val[g.Param(f, k)] = m.FuncParamVal(f, k) }
+		m.Funcs[f].IsExport = f == p.Root
+	}
+	pty := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+	for f := u32(0); f < g.FuncCount; f++ {
+		b := m.AddBlock(f, ir.HintNone)
+		for i := usize(0); i < x.Rel.FactCnt; i++ {
+			q := x.Rel.Facts[i]
+			k := q.Kind
+			if (k == FAlloc || k == FAssign || k == FLoad || k == FGLoad) && g.Values[q.A].Func == f {
+				ins := ir.Inst{Op: ir.OpCopy, TypeID: pty}
+				if k == FAlloc {
+					if q.B == 0 { continue } // the old analysis finds unknown callers itself
+					if x.Rel.ObjKind[q.B] == ObjFunc { ins.Op = ir.OpFuncAddr; ins.A = x.Rel.ObjOf[q.B] } else {
+						ins.Op = ir.OpAlloca
+						w.site[q.B] = m.AddAllocSite(f, ir.TyI64, 1)
+						ins.A = w.site[q.B]
+					}
+				} else if k == FGLoad {
+					a := m.NewVal(pty)
+					_ = m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: a, TypeID: pty, A: cells})
+					ins.Op = ir.OpLoad
+					ins.A = a
+				} else {
+					ins.A = w.of(m, q.B)
+					if k == FLoad { ins.Op = ir.OpLoad; ins.B = q.C * 8 }
+				}
+				ins.Dst = w.of(m, q.A)
+				_ = m.Emit(b, ins)
+			} else if k == FStore && g.Values[q.C].Func == f {
+				_ = m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: pty, A: w.of(m, q.A), B: w.of(m, q.C), C: q.B * 8})
+			} else if k == FGStore && g.Values[q.B].Func == f {
+				a := m.NewVal(pty)
+				_ = m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: a, TypeID: pty, A: cells})
+				_ = m.Emit(b, ir.Inst{Op: ir.OpStore, TypeID: pty, A: a, B: w.of(m, q.B)})
+			} else if k == FRet && q.A == f {
+				_ = m.Emit(b, ir.Inst{Op: ir.OpReturn, Aux: 1, A: w.of(m, q.B)})
+			} else if k == FSite && q.B == f {
+				n := g.Nodes[q.A]
+				start := m.ArgCount
+				for a := u32(0); a < n.ArgCount; a++ { _ = m.AddArg(w.of(m, g.Args[n.ArgStart+a])) }
+				ins := ir.Inst{Op: ir.OpCall, Aux: 1, Dst: w.of(m, n.Dst), TypeID: ir.TyI64, A: n.Callee, B: start, C: n.ArgCount}
+				if n.Op == highmir.NCallInd { ins.Op = ir.OpCallIndirect; ins.A = w.of(m, n.A) }
+				_ = m.Emit(b, ins)
+			}
+		}
+	}
+	if usize(m.InstCount) >= ir.MaxInsts || usize(m.ValCount) >= ir.MaxVals || usize(m.ArgCount) >= ir.MaxArgs { return false }
+	verify.SolveAndersen(m, st)
+	if !st.Converged || st.AllocOverflow { return false }
+	for i := usize(0); i < p.SiteN; i++ {
+		a := w.site[p.Sites[i].Obj]
+		if a == 0 { return false }
+		w.Tiers[i] = LegacyTier{Tier: m.Allocs[a].Tier, Flags: m.Allocs[a].Flags, Unsaid: Unsaid(m.Allocs[a].Tier)}
+	}
+	w.Ok = true
+	return true
+}

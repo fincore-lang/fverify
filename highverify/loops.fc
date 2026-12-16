@@ -252,7 +252,7 @@ func (x *Analysis) loop(g const *highmir.Graph, f u32, l u32, info *LoopInfo) {
 	if info.Status == Unknown && x.short { info.Why = WhyBudget }
 }
 
-func (x *Analysis) target(node u32, h u32) bool { return x.Rel.May(RTarget, node, h, 0) }
+func (x const *Analysis) target(node u32, h u32) bool { return x.Rel.May(RTarget, node, h, 0) }
 
 // isU8 reports whether parameter `k` can be a measure.
 func isU8(g const *highmir.Graph, f u32, k u32) bool { return k < g.Funcs[f].ParamCount && g.Erase(g.TypeOf(g.Param(f, k))) == highmir.TU8 }

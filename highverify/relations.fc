@@ -112,6 +112,7 @@ type Relate struct {
 	Facts    [MaxRelFacts]RelFact
 	FactCnt  usize
 	Complete bool // false: nothing can be excluded
+	Skip     [highmir.MaxFuncs]bool // functions that the root cannot reach; they give no facts
 
 	ObjKind  [MaxObjects]u8
 	ObjOf    [MaxObjects]u32 // node, function or cell
@@ -237,11 +238,18 @@ func (r *Relate) Extract(g const *highmir.Graph, root u32) {
 			if f == root { r.Fact(FAlloc, v, 0, 0) }
 		}
 	}
-	for f := u32(0); f < g.FuncCount; f++ { r.extract(g, f, g.Funcs[f].Body, 0, 0, highmir.MaxDepth) }
+	for f := u32(0); f < g.FuncCount; f++ { if !r.Skip[f] { r.extract(g, f, g.Funcs[f].Body, 0, 0, highmir.MaxDepth) } }
 }
 
 // Analyze extracts and solves.
 func (r *Relate) Analyze(g const *highmir.Graph, root u32) bool {
+	for f := u32(0); f < g.FuncCount; f++ { r.Skip[f] = false }
+	r.Extract(g, root)
+	if !r.Solve() || r.CallsUnknown(root) { return r.Complete }
+	// Again without the functions that cannot run: their code must not weaken the answers.
+	some := false
+	for f := u32(0); f < g.FuncCount; f++ { if f != root && !r.MayCall(root, f) { r.Skip[f] = true; some = true } }
+	if !some { return true }
 	r.Extract(g, root)
 	return r.Solve()
 }
