@@ -5,6 +5,7 @@ package highverify_test with Globals
 import (
 	"std/testing"
 	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fverify/highverify"
 )
 
@@ -49,6 +50,14 @@ func TestWideLoops(t *testing.T) {
 	// All numbers of 64 bits: there is a bound, and it is the largest one.
 	_ = analyse(t, "func @count(%0: u64) -> u64 {\n  %1: u64 = const 0\n  %2: u64 = const 1\n  %3: u64 = loop (%4: u64 = %1) {\n    %5: bool = ult %4, %0\n    if %5 {\n      %6: u64 = add.wrap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n", "count", Budget)
 	if an.Loops[0].Status != highverify.Proven || an.Loops[0].Backs != 0xFFFFFFFFFFFFFFFF { t.Error("u64") }
+}
+
+// A loop without an answer is named with its reason.
+func TestLoopReportNamesTheLoop(t *testing.T) {
+	_ = analyse(t, "extern @tick(%0: u8) effects [Clock]\nfunc @count(%0: u32) -> u32 {\n  %1: u32 = const 0\n  %2: u32 = const 1\n  %3: u32 = loop (%4: u32 = %1) {\n    %5: bool = ule %4, %0\n    if %5 {\n      %6: u8 = const 1\n      call @tick(%6)\n      %7: u32 = add.wrap %4, %2\n      next %7\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n", "count", Budget)
+	var out [512]byte
+	n := an.LoopText(&g, 0, out[:])
+	if an.Loops[0].Status != highverify.Unknown || an.Loops[0].Why != highverify.WhyLong || !ir.BytesEqStr(out[:n], "loop 1 of @count may not end: a counter can pass the end of its range and start again; the interpreter stopped before the loop repeated a state") { t.Error(string(out[:n])) }
 }
 
 func TestWideRecursionAndMemory(t *testing.T) {

@@ -596,6 +596,8 @@ func (c *VC) Generate(g const *highmir.Graph, f u32) bool {
 		}
 	}
 	c.ParamFacts = facts
+	// The target gives the code of an extern function: its contract is assumed.
+	if g.Funcs[f].Extern { return !c.Full }
 	_, _, _ = c.region(g, g.Funcs[f].Body, facts, highmir.MaxDepth)
 	return !c.Full
 }

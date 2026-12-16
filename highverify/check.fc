@@ -38,6 +38,7 @@ const (
 	WhyRelations  u8 = 9 // a table of the relational analysis is full
 	WhySize       u8 = 10 // the size of a buffer may overflow 32 bits
 	WhyGrowth     u8 = 11 // live memory grows without a known bound
+	WhyLong       u8 = 12 // a counter can pass the end of its range, and the run was too long to repeat a state
 
 	MaxArgsShown usize = 8
 
@@ -119,6 +120,7 @@ func WhyText(why u8) string {
 	if why == WhyRelations { return "a table of the relational analysis is full" }
 	if why == WhySize { return "the size of a buffer may overflow 32 bits" }
 	if why == WhyGrowth { return "live memory grows without a known bound" }
+	if why == WhyLong { return "a counter can pass the end of its range and start again; the interpreter stopped before the loop repeated a state" }
 	return "unknown"
 }
 

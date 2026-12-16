@@ -20,6 +20,7 @@ package highverify pure
 
 import (
 	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fsolve/cdcl"
 )
 
@@ -225,7 +226,7 @@ func (x *Analysis) measure(g const *highmir.Graph, f u32, l u32, k u32, up bool,
 				info.Why = WhyNone
 				info.Args = r.Args
 				info.ArgN = r.ArgN
-			}
+			} else if out.Status == highmir.RunLimit && info.Status == Unknown { info.Why = WhyLong }
 		}
 		if a != askYes { return false }
 		if s := x.stride(facts, small, big); s < c { c = s }
@@ -275,7 +276,7 @@ func (x *Analysis) loop(g const *highmir.Graph, f u32, l u32, info *LoopInfo) {
 		_ = x.measure(g, f, l, k, true, info)
 		if info.Status != Disproved { _ = x.measure(g, f, l, k, false, info) }
 	}
-	if info.Status == Unknown && x.short { info.Why = WhyBudget }
+	if info.Status == Unknown && x.short && info.Why != WhyLong { info.Why = WhyBudget }
 }
 
 func (x const *Analysis) target(node u32, h u32) bool { return x.Rel.May(RTarget, node, h, 0) }
@@ -461,6 +462,32 @@ func (x *Analysis) Run(g const *highmir.Graph, root u32, budget u32) bool {
 	}
 	x.memory(g)
 	return true
+}
+
+// LoopText names loop `i` and says what is known about its end. The loops of a function are
+// counted in the order of the text.
+func (x const *Analysis) LoopText(g const *highmir.Graph, i u32, out []byte) usize {
+	n := usize(0)
+	if i >= x.LoopCnt || len(out) < 400 { return 0 }
+	q := x.Loops[i]
+	ir.BufAppendStr(out, &n, "loop ")
+	ir.BufAppendU64(out, &n, u64(i-x.Funcs[q.Func].Loops+1))
+	ir.BufAppendStr(out, &n, " of @")
+	name := g.Name(q.Func)
+	if len(name) > 100 { name = name[:100] }
+	ir.BufAppendBytes(out, &n, name)
+	if q.Status == Proven {
+		ir.BufAppendStr(out, &n, " ends after at most ")
+		ir.BufAppendU64(out, &n, q.Backs)
+		ir.BufAppendStr(out, &n, " repetitions")
+	} else if q.Status == Disproved {
+		ir.BufAppendStr(out, &n, " does not end for the arguments")
+		for k := u32(0); k < q.ArgN && usize(k) < MaxArgsShown; k++ { ir.BufAppendStr(out, &n, " "); ir.BufAppendU64(out, &n, q.Args[k]) }
+	} else {
+		ir.BufAppendStr(out, &n, " may not end: ")
+		ir.BufAppendStr(out, &n, WhyText(q.Why))
+	}
+	return n
 }
 
 // LoopOf returns the result for a loop node.
