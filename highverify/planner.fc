@@ -351,6 +351,17 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 		p.SiteN++
 		p.siteOf[o] = u32(p.SiteN)
 	}
+	// Constant texts are static too. Equal ones have one place.
+	for id := u32(1); id < g.NodeCount; id++ {
+		n := &g.Nodes[id]
+		if n.Op != highmir.NText || n.High == 0 || !x.Funcs[g.Regions[n.In].Func].InScope { continue }
+		seen := false
+		for old := u32(1); old < id && !seen; old++ {
+			o := &g.Nodes[old]
+			seen = o.Op == highmir.NText && o.High == n.High && x.Funcs[g.Regions[o.In].Func].InScope && ir.BytesEq(g.TextOf(o), g.TextOf(n))
+		}
+		if !seen { p.cells += u64((n.High + 7) & ^u32(7)) }
+	}
 	return p.Missing == 0
 }
 
