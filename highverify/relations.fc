@@ -190,7 +190,7 @@ func (r *Relate) extract(g const *highmir.Graph, f u32, reg u32, ifDst u32, loop
 	for at := u32(0); at < g.NodeCount && id != 0; at++ {
 		n := g.Nodes[id]
 		op := n.Op
-		if op >= highmir.NRegion { r.Complete = false; return } // no facts for regions and tasks yet
+		if highmir.IsTask(op) { r.Complete = false; return } // no facts for regions and tasks yet
 		if op == highmir.NYield { r.assign(g, ifDst, n.A) } else if op == highmir.NRet {
 			if pointer(g, n.A) { r.Fact(FRet, f, n.A, 0) }
 		} else if op == highmir.NBreak { r.assign(g, g.Nodes[loop].Dst, n.A) } else if op == highmir.NNext {

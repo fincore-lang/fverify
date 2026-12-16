@@ -13,14 +13,14 @@ import (
 const (
 	// Logic is part of every proof. Change it when the meaning of an obligation, its bytes or
 	// the translation to clauses changes; old proofs are then not found.
-	Logic = "fverify.high.bv8.rup.1"
+	Logic = "fverify.high.bv64.rup.2"
 
 	ClaimHeader = "fverify.claim.1\x00"
 	MaxClaim    usize = 65536
 )
 
 // Claim is the canonical form of an obligation:
-//   header, kind, place, sub, target width (8), used specs, facts, goal, terms
+//   header, kind, place, sub, used specs, facts, goal, terms with their width
 // Terms are numbered in the order of their first use, so the numbers of the generator do not
 // matter. Facts are listed from the newest to the oldest.
 type Claim struct {
@@ -100,7 +100,6 @@ func (c *Claim) Build(v const *VC, ob const *Obligation, specs const [][32]byte)
 	c.u8(ob.Kind)
 	c.u32(ob.Place)
 	c.u32(ob.Sub)
-	c.u8(8)
 	if ob.Uses != 0 { _ = c.addSpec(&specs[ob.Uses-1]) }
 	var facts u32 = 0
 	at := ob.Facts
@@ -127,9 +126,10 @@ func (c *Claim) Build(v const *VC, ob const *Obligation, specs const [][32]byte)
 	for i := u32(0); i < c.count && !c.Full; i++ {
 		x := v.Terms[c.order[i]]
 		c.u8(x.Op)
-		if x.Bool { c.u8(1) } else { c.u8(8) }
+		c.u8(x.Bits)
 		if x.Op == TVar || x.Op == TConst {
 			c.u32(x.A)
+			if x.Bits > 32 { c.u32(x.B) }
 		} else {
 			c.u32(c.number[x.A])
 			if x.B != 0 { c.u32(c.number[x.B]) }
@@ -143,8 +143,31 @@ func (c *Claim) Build(v const *VC, ob const *Obligation, specs const [][32]byte)
 // holds exactly when the formula has no solution.
 type Blast struct {
 	F    cnf.Formula
-	bits [MaxTerms][8]u32 // literals; a bool uses bits[t][0]
+	bits [MaxTerms][64]u32 // literals; the bits above the width are false
 	one  u32              // a literal that is always true
+	gates [gateHash]gate  // last gate with this hash
+}
+
+// gate is r = x and y, or r = x xor y. Equal gates have one variable.
+type gate struct {
+	x u32
+	y u32
+	r u32
+	xor bool
+}
+
+const gateHash usize = 16384
+
+func slot(x u32, y u32, xor bool) usize {
+	h := u64(x)*0x9E3779B97F4A7C15 ^ u64(y)*0xD6E8FEB86659FD93
+	if xor { h = ^h }
+	return usize((h^(h>>29))>>20) & (gateHash - 1)
+}
+
+func (b const *Blast) find(x u32, y u32, xor bool) u32 {
+	q := b.gates[slot(x, y, xor)]
+	if q.r != 0 && q.x == x && q.y == y && q.xor == xor { return q.r }
+	return 0
 }
 
 func (b *Blast) zero() u32 { return cnf.Not(b.one) }
@@ -153,7 +176,10 @@ func (b *Blast) and2(x u32, y u32) u32 {
 	if x == b.one || x == y { return y }
 	if y == b.one { return x }
 	if x == b.zero() || y == b.zero() || x == cnf.Not(y) { return b.zero() }
+	if x > y { t := x; x = y; y = t }
+	if r := b.find(x, y, false); r != 0 { return r }
 	r := cnf.Pos(b.F.NewVar())
+	b.gates[slot(x, y, false)] = gate{x: x, y: y, r: r}
 	b.F.Add2(cnf.Not(r), x)
 	b.F.Add2(cnf.Not(r), y)
 	b.F.Add3(r, cnf.Not(x), cnf.Not(y))
@@ -169,93 +195,167 @@ func (b *Blast) xor2(x u32, y u32) u32 {
 	if y == b.zero() { return x }
 	if x == y { return b.zero() }
 	if x == cnf.Not(y) { return b.one }
+	if x > y { t := x; x = y; y = t }
+	// A negated operand negates the result.
+	neg := (x ^ y) & 1
+	x = x & 0xFFFFFFFE
+	y = y & 0xFFFFFFFE
+	if r := b.find(x, y, true); r != 0 { return r ^ neg }
 	r := cnf.Pos(b.F.NewVar())
+	b.gates[slot(x, y, true)] = gate{x: x, y: y, r: r, xor: true}
 	b.F.Add3(cnf.Not(r), x, y)
 	b.F.Add3(cnf.Not(r), cnf.Not(x), cnf.Not(y))
 	b.F.Add3(r, cnf.Not(x), y)
 	b.F.Add3(r, x, cnf.Not(y))
-	return r
+	return r ^ neg
 }
 
-// sum returns x + y + carry and the carry out of the last bit.
-func (b *Blast) sum(x const *[8]u32, y const *[8]u32, carry u32) ([8]u32, u32) {
-	var r [8]u32
-	for i := usize(0); i < 8; i++ {
+// sum writes x + y + carry and returns the carry out of bit n-1.
+func (b *Blast) sum(x const *[64]u32, y const *[64]u32, carry u32, n usize, r *[64]u32) u32 {
+	for i := usize(0); i < n && i < 64; i++ {
 		half := b.xor2(x[i], y[i])
 		r[i] = b.xor2(half, carry)
 		carry = b.or2(b.and2(x[i], y[i]), b.and2(half, carry))
 	}
-	return r, carry
+	return carry
 }
 
-// geq is x >= y: the carry of x + ~y + 1.
-func (b *Blast) geq(x const *[8]u32, y const *[8]u32) u32 {
+// geq is x >= y: the carry of x + ~y + 1. For signed numbers the top bits change places.
+func (b *Blast) geq(x const *[64]u32, y const *[64]u32, n usize, signed bool) u32 {
 	var ge u32 = b.one
-	for i := usize(0); i < 8; i++ {
-		ny := cnf.Not(y[i])
-		ge = b.or2(b.and2(x[i], ny), b.and2(b.or2(x[i], ny), ge))
+	for i := usize(0); i < n && i < 64; i++ {
+		p := x[i]
+		q := y[i]
+		if signed && i+1 == n { p = y[i]; q = x[i] }
+		ny := cnf.Not(q)
+		ge = b.or2(b.and2(p, ny), b.and2(b.or2(p, ny), ge))
 	}
 	return ge
 }
 
-// product returns the low byte and whether the high byte is zero.
-func (b *Blast) product(x const *[8]u32, y const *[8]u32) ([8]u32, u32) {
-	var acc [8]u32
-	for i := usize(0); i < 8; i++ { acc[i] = b.zero() }
+func (b *Blast) fill(r *[64]u32) { for i := usize(0); i < 64; i++ { r[i] = b.zero() } }
+
+// product writes the low n bits. With `check` it returns whether the rest is zero.
+func (b *Blast) product(x const *[64]u32, y const *[64]u32, n usize, check bool, r *[64]u32) u32 {
+	var acc [64]u32
+	b.fill(&acc)
 	fits := b.one
-	for k := usize(0); k < 8; k++ {
-		var row [8]u32
-		for i := usize(0); i < 8; i++ {
-			if i >= k { row[i] = b.and2(x[i-k], y[k]) } else { row[i] = b.zero() }
-		}
-		for i := 8 - k; i < 8; i++ { fits = b.and2(fits, cnf.Not(b.and2(x[i], y[k]))) }
-		s, carry := b.sum(&acc, &row, b.zero())
-		acc = s
-		fits = b.and2(fits, cnf.Not(carry))
+	if n > 64 { return b.zero() }
+	for k := usize(0); k < n; k++ {
+		if y[k] == b.zero() { continue }
+		var row [64]u32
+		b.fill(&row)
+		for i := k; i < n; i++ { row[i] = b.and2(x[i-k], y[k]) }
+		for i := n - k; check && i < n; i++ { fits = b.and2(fits, cnf.Not(b.and2(x[i], y[k]))) }
+		var s [64]u32
+		carry := b.sum(&acc, &row, b.zero(), n, &s)
+		for i := usize(0); i < n; i++ { acc[i] = s[i] }
+		if check { fits = b.and2(fits, cnf.Not(carry)) }
 	}
-	return acc, fits
+	for i := usize(0); i < n; i++ { r[i] = acc[i] }
+	return fits
+}
+
+// size writes |x| and returns the sign.
+func (b *Blast) size(x const *[64]u32, n usize, r *[64]u32) u32 {
+	if n == 0 || n > 64 { return b.zero() }
+	sign := x[n-1]
+	var flip [64]u32
+	var none [64]u32
+	b.fill(&none)
+	for i := usize(0); i < n; i++ { flip[i] = b.xor2(x[i], sign) }
+	_ = b.sum(&flip, &none, sign, n, r)
+	return sign
+}
+
+// shift moves by the number in y, one bit of y at a time.
+func (b *Blast) shift(x const *[64]u32, y const *[64]u32, ybits usize, n usize, left bool, rest u32, r *[64]u32) {
+	if n > 64 { return }
+	var cur [64]u32
+	b.fill(&cur)
+	for i := usize(0); i < n; i++ { cur[i] = x[i] }
+	for k := usize(0); k < ybits && k < 64; k++ {
+		if y[k] == b.zero() { continue }
+		by := usize(64)
+		if k < 6 { by = usize(1) << k }
+		var s [64]u32
+		b.fill(&s)
+		for i := usize(0); i < n; i++ {
+			from := rest
+			if left { if i >= by { from = cur[i-by] } } else if i+by < n { from = cur[i+by] }
+			s[i] = b.or2(b.and2(y[k], from), b.and2(cnf.Not(y[k]), cur[i]))
+		}
+		for i := usize(0); i < n; i++ { cur[i] = s[i] }
+	}
+	for i := usize(0); i < n; i++ { r[i] = cur[i] }
 }
 
 func (b *Blast) translate(v const *VC, t u32) {
 	x := v.Terms[t]
-	n := usize(8)
-	if x.Bool { n = 1 }
-	var r [8]u32
-	for i := usize(0); i < 8; i++ { r[i] = b.zero() }
+	n := usize(x.Bits)
+	r := &b.bits[t]
+	b.fill(r)
+	if n == 0 || n > 64 { b.F.Full = true; return }
 	if x.Op == TVar {
 		for i := usize(0); i < n; i++ { r[i] = cnf.Pos(b.F.NewVar()) }
-	} else if x.Op == TConst {
-		for i := usize(0); i < n; i++ {
-			if ((x.A >> u32(i)) & 1) != 0 { r[i] = b.one }
-		}
-	} else {
-		p := b.bits[x.A]
-		q := b.bits[x.B]
-		if x.Op == TNot { r[0] = cnf.Not(p[0]) } else if x.Op == TAnd { r[0] = b.and2(p[0], q[0]) } else if x.Op == TOr { r[0] = b.or2(p[0], q[0]) } else if x.Op == TUle { r[0] = b.geq(&q, &p) } else if x.Op == TUlt { r[0] = cnf.Not(b.geq(&p, &q)) } else if x.Op == TEq {
-			r[0] = b.one
-			for i := usize(0); i < 8; i++ { r[0] = b.and2(r[0], cnf.Not(b.xor2(p[i], q[i]))) }
-		} else if x.Op == TIte {
-			w := b.bits[x.C]
-			for i := usize(0); i < n; i++ { r[i] = b.or2(b.and2(p[0], q[i]), b.and2(cnf.Not(p[0]), w[i])) }
-		} else if x.Op == TAdd || x.Op == TAddFit {
-			s, carry := b.sum(&p, &q, b.zero())
-			if x.Op == TAdd { r = s } else { r[0] = cnf.Not(carry) }
-		} else if x.Op == TSub {
-			for i := usize(0); i < 8; i++ { q[i] = cnf.Not(q[i]) }
-			s, _ := b.sum(&p, &q, b.one)
-			r = s
-		} else if x.Op == TSubFit { r[0] = b.geq(&p, &q) } else {
-			s, fits := b.product(&p, &q)
-			if x.Op == TMul { r = s } else { r[0] = fits }
-		}
+		return
 	}
-	b.bits[t] = r
+	if x.Op == TConst {
+		k := u64(x.B)<<32 | u64(x.A)
+		for i := usize(0); i < n; i++ { if ((k >> u64(i)) & 1) != 0 { r[i] = b.one } }
+		return
+	}
+	p := b.bits[x.A]
+	q := b.bits[x.B]
+	m := usize(v.Terms[x.A].Bits) // width of the operands
+	if m == 0 || m > 64 { b.F.Full = true; return }
+	op := x.Op
+	if op == TNot { r[0] = cnf.Not(p[0]) } else if op == TAnd { r[0] = b.and2(p[0], q[0]) } else if op == TOr { r[0] = b.or2(p[0], q[0]) } else if op == TUle || op == TSle { r[0] = b.geq(&q, &p, m, op == TSle) } else if op == TUlt || op == TSlt { r[0] = cnf.Not(b.geq(&p, &q, m, op == TSlt)) } else if op == TEq {
+		e := b.one
+		for i := usize(0); i < m; i++ { e = b.and2(e, cnf.Not(b.xor2(p[i], q[i]))) }
+		r[0] = e
+	} else if op == TIte {
+		w := b.bits[x.C]
+		for i := usize(0); i < n; i++ { r[i] = b.or2(b.and2(p[0], q[i]), b.and2(cnf.Not(p[0]), w[i])) }
+	} else if op == TBand { for i := usize(0); i < n; i++ { r[i] = b.and2(p[i], q[i]) } } else if op == TBor { for i := usize(0); i < n; i++ { r[i] = b.or2(p[i], q[i]) } } else if op == TBxor { for i := usize(0); i < n; i++ { r[i] = b.xor2(p[i], q[i]) } } else if op == TShl || op == TShr || op == TSar {
+		rest := b.zero()
+		if op == TSar { rest = p[m-1] }
+		b.shift(&p, &q, usize(v.Terms[x.B].Bits), n, op == TShl, rest, r)
+	} else if op == TZext || op == TSext {
+		for i := usize(0); i < n; i++ { if i < m { r[i] = p[i] } else if op == TSext { r[i] = p[m-1] } }
+	} else {
+		var s [64]u32
+		b.fill(&s)
+		if op == TAdd || op == TAddFit || op == TAddFitS {
+			carry := b.sum(&p, &q, b.zero(), m, &s)
+			// Signed: the operands have one sign and the sum has the other.
+			if op == TAddFit { r[0] = cnf.Not(carry) } else if op == TAddFitS { r[0] = b.or2(b.xor2(p[m-1], q[m-1]), cnf.Not(b.xor2(p[m-1], s[m-1]))) }
+		} else if op == TSubFit { r[0] = b.geq(&p, &q, m, false) } else if op == TSub || op == TSubFitS {
+			for i := usize(0); i < m; i++ { q[i] = cnf.Not(q[i]) }
+			_ = b.sum(&p, &q, b.one, m, &s)
+			if op == TSubFitS { r[0] = b.or2(b.xor2(p[m-1], q[m-1]), cnf.Not(b.xor2(p[m-1], s[m-1]))) }
+		} else if op == TMul || op == TMulFit {
+			fits := b.product(&p, &q, m, op == TMulFit, &s)
+			if op == TMulFit { r[0] = fits }
+		} else if op == TMulFitS {
+			// |a| * |b| is below 2^(m-1), or equal to it when the result is negative.
+			var pa [64]u32
+			var qa [64]u32
+			sign := b.xor2(b.size(&p, m, &pa), b.size(&q, m, &qa))
+			fits := b.product(&pa, &qa, m, true, &s)
+			low := b.zero()
+			for i := usize(0); i+1 < m; i++ { low = b.or2(low, s[i]) }
+			r[0] = b.and2(fits, b.or2(cnf.Not(s[m-1]), b.and2(sign, cnf.Not(low))))
+		} else { b.F.Full = true }
+		if op == TAdd || op == TSub || op == TMul { for i := usize(0); i < n; i++ { r[i] = s[i] } }
+	}
 }
 
 // Build translates the terms of `c` in their canonical order, so the clauses depend only on
 // the claim. Call it directly after c.Build for the same obligation.
 func (b *Blast) Build(v const *VC, ob const *Obligation, c const *Claim) bool {
 	b.F.Reset()
+	for i := usize(0); i < gateHash; i++ { b.gates[i].r = 0 }
 	b.one = cnf.Pos(b.F.NewVar())
 	b.F.Add1(b.one)
 	for i := u32(0); i < c.count; i++ { b.translate(v, c.order[i]) }

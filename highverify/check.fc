@@ -55,7 +55,7 @@ type Result struct {
 	Reused bool
 	Claim  [32]byte // BLAKE3 of the claim
 	Proof  [32]byte // valid when Proven
-	Args   [MaxArgsShown]u8 // valid when Disproved
+	Args   [MaxArgsShown]u64 // valid when Disproved: patterns, see int.fc of highmir
 	ArgN   u32
 }
 
@@ -171,14 +171,13 @@ func (w *Work) replay(g const *highmir.Graph, f u32, r *Result) highmir.Outcome 
 		t := w.claim.order[i]
 		x := w.vc.Terms[t]
 		if x.Op != TVar || x.A == 0 || x.A > n { continue }
-		bits := usize(8)
-		if x.Bool { bits = 1 }
-		for b := usize(0); b < bits; b++ {
+		for b := usize(0); b < usize(x.Bits) && b < 64; b++ {
 			if w.sat.Value(cnf.VarOf(w.blast.bits[t][b])) { args[x.A-1] |= u64(1) << u64(b) }
 		}
 	}
+	for i := u32(0); i < n; i++ { args[i] = highmir.Extend(g.Erase(g.TypeOf(g.Param(f, i))), args[i]) }
 	r.ArgN = n
-	for i := usize(0); i < MaxArgsShown && i < usize(n); i++ { r.Args[i] = u8(args[i]) }
+	for i := usize(0); i < MaxArgsShown && i < usize(n); i++ { r.Args[i] = args[i] }
 	return w.in.Run(g, f, args[:n], 1000000)
 }
 

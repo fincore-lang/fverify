@@ -12,7 +12,9 @@
 // result predicate. A value that was read from an array is unknown too. Therefore a
 // counterexample is only a candidate until the interpreter has confirmed it.
 //
-// Terms are bit-exact: u8 has 8 bits and bool has one. References, function values and
+// Terms are bit-exact: an integer has the bits of its type and bool has one. A product of two
+// unknown numbers above 16 bits is too large for the solver; a remainder then has only the
+// facts about its range. References, function values and
 // relations have no terms with a meaning, so nothing can be proven from them.
 //
 // A loop is cut at its head: the carried values are new unknown values with the facts of
@@ -29,7 +31,7 @@ const (
 	MaxObs   usize = 2048
 
 	TVar    u8 = 1 // unknown value; A = index of the parameter + 1, or 0
-	TConst  u8 = 2 // A = value
+	TConst  u8 = 2 // B:A = value
 	TUlt    u8 = 3
 	TUle    u8 = 4
 	TEq     u8 = 5
@@ -37,20 +39,33 @@ const (
 	TOr     u8 = 7
 	TNot    u8 = 8
 	TIte    u8 = 9 // A ? B : C
-	TAdd    u8 = 10 // modulo 256
+	TAdd    u8 = 10 // modulo 2^Bits
 	TSub    u8 = 11
 	TMul    u8 = 12
-	TAddFit u8 = 13 // the exact sum, difference or product is in 0..255
+	TAddFit u8 = 13 // the exact unsigned sum, difference or product has Bits bits
 	TSubFit u8 = 14
 	TMulFit u8 = 15
+	TAddFitS u8 = 16 // the same for signed numbers
+	TSubFitS u8 = 17
+	TMulFitS u8 = 18
+	TSlt    u8 = 19
+	TSle    u8 = 20
+	TBand   u8 = 21
+	TBor    u8 = 22
+	TBxor   u8 = 23
+	TShl    u8 = 24 // A << B, 0 for B >= Bits; B has its own width
+	TShr    u8 = 25
+	TSar    u8 = 26
+	TZext   u8 = 27 // A with Bits bits: cut off, or extended with zeros
+	TSext   u8 = 28 // the same, extended with the sign
 
 	ObParam    u8 = 1 // argument `Sub` of the call at `Node`
 	ObResult   u8 = 2 // `ret` against the result type
 	ObRefine   u8 = 3
 	ObYield    u8 = 4 // result of `if`
-	ObOverflow u8 = 5 // add.trap, sub.trap, mul.trap
+	ObOverflow u8 = 5 // add.trap, sub.trap, mul.trap, convert.trap
 	ObBounds   u8 = 6 // array index
-	ObRem      u8 = 7 // divisor of rem is not 0
+	ObRem      u8 = 7 // divisor of div or rem is not 0
 	ObMemory   u8 = 8 // nil, bounds or kind of an object; always unknown
 	ObSize     u8 = 9 // size of a buffer fits in 32 bits
 	ObInit     u8 = 10 // first value `Sub` of a loop against its carried type
@@ -62,11 +77,14 @@ const (
 	MaxListed usize = 16384
 
 	noTerm u32 = 0
+
+	termHash usize = 16384
 )
 
 type Term struct {
 	Op   u8
 	Bool bool
+	Bits u8 // 1 for bool
 	A    u32
 	B    u32
 	C    u32
@@ -118,6 +136,7 @@ type PointRec struct {
 type VC struct {
 	Terms     [MaxTerms]Term // 0 is reserved
 	TermCount u32
+	known     [termHash]u32 // last term with this hash; it can be removed or replaced
 	Facts     [MaxFacts]Fact // 0 = empty list
 	FactCount u32
 	Obs       [MaxObs]Obligation
@@ -142,9 +161,28 @@ type VC struct {
 	fn    u32
 }
 
+// term adds a term of type bool, or of the type of its operands.
 func (c *VC) term(op u8, isBool bool, a u32, b u32, d u32) u32 {
+	var bits u8 = 1
+	if !isBool { bits = c.Terms[a].Bits; if op == TIte { bits = c.Terms[b].Bits } }
+	return c.wide(op, bits, isBool, a, b, d)
+}
+
+func (c *VC) number(v u64, bits u8) u32 { return c.wide(TConst, bits, false, u32(v), u32(v>>32), 0) }
+func (c *VC) truth(b u32) u32 { return c.wide(TConst, 1, true, b, 0, 0) }
+
+func (c *VC) wide(op u8, bits u8, isBool bool, a u32, b u32, d u32) u32 {
+	// Equal terms get one number, so a fact and an equal goal need no search. An unknown value
+	// is always new.
+	h := (u64(a)*0x9E3779B97F4A7C15 ^ u64(b)*0xD6E8FEB86659FD93 ^ u64(d)*0xC2B2AE3D27D4EB4F ^ (u64(op)<<8|u64(bits))*0x165667B19E3779F9)
+	s := usize(h>>40) & (termHash - 1)
+	if i := c.known[s]; op != TVar && i != 0 && i < c.TermCount {
+		o := c.Terms[i]
+		if o.Op == op && o.Bool == isBool && o.Bits == bits && o.A == a && o.B == b && o.C == d { return i }
+	}
 	if usize(c.TermCount) >= MaxTerms { c.Full = true; return 1 }
-	c.Terms[c.TermCount] = Term{Op: op, Bool: isBool, A: a, B: b, C: d}
+	c.known[s] = c.TermCount
+	c.Terms[c.TermCount] = Term{Op: op, Bool: isBool, Bits: bits, A: a, B: b, C: d}
 	c.TermCount++
 	return c.TermCount - 1
 }
@@ -165,19 +203,38 @@ func (c *VC) oblige(kind u8, node u32, sub u32, facts u32, goal u32, uses u32) {
 
 // pred translates a predicate. `callee` is FuncID+1 when the predicate belongs to a callee:
 // then its values are parameters, and `args` is the start of the arguments in g.Args.
-func (c *VC) pred(g const *highmir.Graph, p u32, self u32, callee u32, args u32, depth u32) u32 decreases(depth) {
+func (c *VC) pred(g const *highmir.Graph, p u32, self u32, callee u32, args u32, depth u32) u32 { return c.predOf(g, p, self, callee, args, c.Terms[self].Bits, depth) }
+
+// bitsOfPred is the width of a predicate operand, 0 for a number.
+func bitsOfPred(g const *highmir.Graph, p u32, self u8) u8 {
+	n := g.Preds[p]
+	if n.Op == highmir.PSelf { return self }
+	if n.Op == highmir.PValue { return bitsOf(g, g.TypeOf(n.A)) }
+	return 0
+}
+
+// predOf: a number has the width `bits`, which comes from the other side of its operation.
+func (c *VC) predOf(g const *highmir.Graph, p u32, self u32, callee u32, args u32, bits u8, depth u32) u32 decreases(depth) {
 	if depth == 0 || p == 0 { c.Full = true; return 1 }
 	n := g.Preds[p]
 	if n.Op == highmir.PSelf { return self }
-	if n.Op == highmir.PU8 { return c.term(TConst, false, n.A, 0, 0) }
-	if n.Op == highmir.PBool { return c.term(TConst, true, n.A, 0, 0) }
+	if n.Op == highmir.PU8 || n.Op == highmir.PWide || n.Op == highmir.PNeg { return c.number(n.Number(), bits) }
+	if n.Op == highmir.PBool { return c.truth(n.A) }
 	if n.Op == highmir.PValue {
 		if callee != 0 { return c.env[g.Args[args+g.Values[n.A].Local]] }
 		return c.env[n.A]
 	}
-	a := c.pred(g, n.A, self, callee, args, depth-1)
+	if n.Op == highmir.PUlt || n.Op == highmir.PUle || n.Op == highmir.PSlt || n.Op == highmir.PSle || n.Op == highmir.PEq || n.Op == highmir.PNe {
+		me := c.Terms[self].Bits
+		bits = bitsOfPred(g, n.A, me)
+		if bits == 0 { bits = bitsOfPred(g, n.B, me) }
+		if bits == 0 { bits = 64 }
+	}
+	a := c.predOf(g, n.A, self, callee, args, bits, depth-1)
 	if n.Op == highmir.PNot { return c.term(TNot, true, a, 0, 0) }
-	b := c.pred(g, n.B, self, callee, args, depth-1)
+	b := c.predOf(g, n.B, self, callee, args, bits, depth-1)
+	if n.Op == highmir.PSlt { return c.term(TSlt, true, a, b, 0) }
+	if n.Op == highmir.PSle { return c.term(TSle, true, a, b, 0) }
 	if n.Op == highmir.PUlt { return c.term(TUlt, true, a, b, 0) }
 	if n.Op == highmir.PUle { return c.term(TUle, true, a, b, 0) }
 	if n.Op == highmir.PAnd { return c.term(TAnd, true, a, b, 0) }
@@ -189,6 +246,13 @@ func (c *VC) pred(g const *highmir.Graph, p u32, self u32, callee u32, args u32,
 
 func isBoolType(g const *highmir.Graph, ty u32) bool { return g.Erase(ty) == highmir.TBool }
 
+// bitsOf is the width of the term of a value. References and the like have 8 bits without a
+// meaning.
+func bitsOf(g const *highmir.Graph, ty u32) u8 {
+	if n := highmir.Bits(g.Erase(ty)); n != 0 { return u8(n) }
+	return 8
+}
+
 // enter adds the obligation that `t` satisfies type `ty`, then the fact.
 func (c *VC) enter(g const *highmir.Graph, kind u8, node u32, ty u32, t u32, facts u32) u32 {
 	if g.KindOf(ty) != highmir.TKRefined { return facts }
@@ -197,7 +261,8 @@ func (c *VC) enter(g const *highmir.Graph, kind u8, node u32, ty u32, t u32, fac
 	return c.know(facts, goal, 0)
 }
 
-func (c *VC) unknown(isBool bool) u32 { return c.term(TVar, isBool, 0, 0, 0) }
+// unknown is a new value of type `ty`, TBool for a truth value.
+func (c *VC) unknown(g const *highmir.Graph, ty u32) u32 { return c.wide(TVar, bitsOf(g, ty), isBoolType(g, ty), 0, 0, 0) }
 
 func (c *VC) list(t u32) {
 	if usize(c.ListCount) >= MaxListed { c.Full = true; return }
@@ -253,7 +318,7 @@ func (c *VC) loopNode(g const *highmir.Graph, id u32, facts u32, depth u32) (u32
 	inner := facts
 	for k := u32(0); k < n.ArgCount; k++ {
 		v := g.Args[n.ArgStart+n.ArgCount+k]
-		t := c.unknown(isBoolType(g, g.TypeOf(v)))
+		t := c.unknown(g, g.TypeOf(v))
 		c.list(t)
 		c.env[v] = t
 		if g.KindOf(g.TypeOf(v)) == highmir.TKRefined { inner = c.know(inner, c.pred(g, g.Types[g.TypeOf(v)].Pred, t, 0, 0, highmir.MaxDepth), 0) }
@@ -263,7 +328,7 @@ func (c *VC) loopNode(g const *highmir.Graph, id u32, facts u32, depth u32) (u32
 	_, _, _ = c.region(g, n.Then, inner, depth-1)
 	c.loop = outer
 	if n.Dst == 0 { return 0, facts }
-	v := c.unknown(isBoolType(g, g.TypeOf(n.Dst)))
+	v := c.unknown(g, g.TypeOf(n.Dst))
 	ty := g.TypeOf(n.Dst)
 	// Every `break` checked the type.
 	if g.KindOf(ty) == highmir.TKRefined { facts = c.know(facts, c.pred(g, g.Types[ty].Pred, v, 0, 0, highmir.MaxDepth), 0) }
@@ -296,6 +361,68 @@ func (c *VC) nextNode(g const *highmir.Graph, n const *highmir.Node, id u32, fac
 	c.BackCount++
 }
 
+func (c *VC) bitwise(g const *highmir.Graph, n const *highmir.Node, a u32, b u32) u32 {
+	op := n.Op
+	if op == highmir.NBand { return c.term(TBand, false, a, b, 0) }
+	if op == highmir.NBor { return c.term(TBor, false, a, b, 0) }
+	if op == highmir.NBxor { return c.term(TBxor, false, a, b, 0) }
+	if op == highmir.NBnot { return c.term(TBxor, false, a, c.number(0xFFFFFFFFFFFFFFFF, c.Terms[a].Bits), 0) }
+	if op == highmir.NShl { return c.term(TShl, false, a, b, 0) }
+	if highmir.IsSigned(g.TypeOf(n.Dst)) { return c.term(TSar, false, a, b, 0) }
+	return c.term(TShr, false, a, b, 0)
+}
+
+// convert: the value stays the same when it is in the range of both types.
+func (c *VC) convert(g const *highmir.Graph, n const *highmir.Node, id u32, a u32, facts u32) (u32, u32) {
+	from := g.Erase(g.TypeOf(n.A))
+	to := g.TypeOf(n.Dst)
+	signed := highmir.IsSigned(from)
+	bits := c.Terms[a].Bits
+	if n.Mode == highmir.ModeTrap {
+		le := TUle
+		if signed { le = TSle }
+		ok := c.truth(1)
+		// The lower end: only a signed number can be below it.
+		if signed && (!highmir.IsSigned(to) || highmir.Bits(to) < u32(bits)) { ok = c.term(le, true, c.number(highmir.Least(to), bits), a, 0) }
+		if highmir.Greatest(to) < highmir.Greatest(from) { ok = c.term(TAnd, true, ok, c.term(le, true, a, c.number(highmir.Greatest(to), bits), 0), 0) }
+		c.oblige(ObOverflow, id, 0, facts, ok, 0)
+		facts = c.know(facts, ok, 0)
+	}
+	op := TZext
+	if signed { op = TSext }
+	return c.wide(op, u8(highmir.Bits(to)), false, a, 0, 0), facts
+}
+
+// division gives facts about the quotient and the remainder instead of a term.
+func (c *VC) division(g const *highmir.Graph, n const *highmir.Node, id u32, a u32, b u32, facts u32) (u32, u32) {
+	ty := g.TypeOf(n.Dst)
+	bits := c.Terms[b].Bits
+	zero := c.number(0, bits)
+	ok := c.term(TNot, true, c.term(TEq, true, b, zero, 0), 0, 0)
+	c.oblige(ObRem, id, 0, facts, ok, 0)
+	facts = c.know(facts, ok, 0)
+	q := c.unknown(g, ty)
+	r := c.unknown(g, ty)
+	v := r
+	if n.Op == highmir.NDiv { v = q }
+	if highmir.IsSigned(ty) {
+		// For a >= 0 and b > 0 both results are in 0..a, and the remainder is below b.
+		plain := c.term(TAnd, true, c.term(TSle, true, zero, a, 0), c.term(TSlt, true, zero, b, 0), 0)
+		in := c.term(TAnd, true, c.term(TSle, true, zero, v, 0), c.term(TSle, true, v, a, 0), 0)
+		if n.Op == highmir.NRem { in = c.term(TAnd, true, in, c.term(TSlt, true, v, b, 0), 0) }
+		return v, c.know(facts, c.term(TOr, true, c.term(TNot, true, plain, 0, 0), in, 0), 0)
+	}
+	facts = c.know(facts, c.term(TUlt, true, r, b, 0), 0)
+	if bits > 16 && c.Terms[b].Op != TConst {
+		return v, c.know(facts, c.term(TUle, true, v, a, 0), 0)
+	}
+	// a == q * b + r without overflow, and r < b: this defines q and r.
+	qb := c.term(TMul, false, q, b, 0)
+	facts = c.know(facts, c.term(TMulFit, true, q, b, 0), 0)
+	facts = c.know(facts, c.term(TAddFit, true, qb, r, 0), 0)
+	return v, c.know(facts, c.term(TEq, true, c.term(TAdd, false, qb, r, 0), a, 0), 0)
+}
+
 // region returns the term of its result, the facts at its end, and whether control reaches
 // the code after it.
 func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u32, bool) decreases(depth) {
@@ -310,7 +437,7 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 		var v u32 = 0
 		if op == highmir.NYield { return a, facts, true }
 		// Regions and tasks have no rules here yet: nothing is proven about the function.
-		if op >= highmir.NRegion { c.Full = true; return a, facts, true }
+		if highmir.IsTask(op) { c.Full = true; return a, facts, true }
 		if op == highmir.NRet {
 			facts = c.enter(g, ObResult, id, g.Funcs[c.fn].Result, a, facts)
 			return a, facts, false
@@ -322,44 +449,42 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 			c.nextNode(g, &n, id, facts)
 			return 0, facts, false
 		} else if op == highmir.NConst {
-			v = c.term(TConst, isBoolType(g, g.TypeOf(n.Dst)), n.Imm, 0, 0)
+			if isBoolType(g, g.TypeOf(n.Dst)) { v = c.truth(n.Imm) } else { v = c.number(n.Const(), bitsOf(g, g.TypeOf(n.Dst))) }
 		} else if op == highmir.NLoop {
 			v, facts = c.loopNode(g, id, facts, depth-1)
 		} else if (op == highmir.NEq || op == highmir.NNe) && g.Erase(g.TypeOf(n.A)) == highmir.TRef {
-			v = c.unknown(true)
-		} else if op == highmir.NRem {
-			ok := c.term(TNot, true, c.term(TEq, true, b, c.term(TConst, false, 0, 0, 0), 0), 0, 0)
-			c.oblige(ObRem, id, 0, facts, ok, 0)
-			facts = c.know(facts, ok, 0)
-			// a == q * b + v without overflow, and v < b: this defines q and v.
-			q := c.unknown(false)
-			v = c.unknown(false)
-			qb := c.term(TMul, false, q, b, 0)
-			facts = c.know(facts, c.term(TMulFit, true, q, b, 0), 0)
-			facts = c.know(facts, c.term(TAddFit, true, qb, v, 0), 0)
-			facts = c.know(facts, c.term(TEq, true, c.term(TAdd, false, qb, v, 0), a, 0), 0)
-			facts = c.know(facts, c.term(TUlt, true, v, b, 0), 0)
+			v = c.unknown(g, highmir.TBool)
+		} else if op == highmir.NRem || op == highmir.NDiv {
+			v, facts = c.division(g, &n, id, a, b, facts)
 		} else if op == highmir.NNewBuf || op == highmir.NNewObj {
-			if op == highmir.NNewBuf && n.Imm > 0 && 0xFFFFFFFF/n.Imm < 255 {
-				ok := c.term(TUle, true, a, c.term(TConst, false, 0xFFFFFFFF/n.Imm, 0, 0), 0)
+			if op == highmir.NNewBuf && n.Imm > 0 && u64(0xFFFFFFFF/n.Imm) < highmir.Greatest(g.Erase(g.TypeOf(n.A))) {
+				ok := c.term(TUle, true, a, c.number(u64(0xFFFFFFFF/n.Imm), c.Terms[a].Bits), 0)
 				c.oblige(ObSize, id, 0, facts, ok, 0)
 				facts = c.know(facts, ok, 0)
 			}
 			c.point(g, &n, id, facts)
-			v = c.unknown(false)
+			v = c.unknown(g, highmir.TRef)
 		} else if op == highmir.NSlice || op == highmir.NLoad || op == highmir.NStore {
-			c.oblige(ObMemory, id, 0, facts, c.unknown(true), 0)
-			if n.Dst != 0 { v = c.unknown(false) }
+			c.oblige(ObMemory, id, 0, facts, c.unknown(g, highmir.TBool), 0)
+			if n.Dst != 0 { v = c.unknown(g, highmir.TRef) }
 		} else if op == highmir.NNil || op == highmir.NGlobalLoad || op == highmir.NFuncRef || op == highmir.NDatalog {
-			v = c.unknown(false)
+			v = c.unknown(g, highmir.TRef)
 		} else if op == highmir.NCallInd {
-			if mayRefuse(g, g.TypeOf(n.A)) { c.oblige(ObParam, id, 0, facts, c.unknown(true), 0) }
+			if mayRefuse(g, g.TypeOf(n.A)) { c.oblige(ObParam, id, 0, facts, c.unknown(g, highmir.TBool), 0) }
 			c.point(g, &n, id, facts)
-			v = c.unknown(isBoolType(g, g.TypeOf(n.Dst)))
+			v = c.unknown(g, g.TypeOf(n.Dst))
 		} else if op == highmir.NUlt {
 			v = c.term(TUlt, true, a, b, 0)
 		} else if op == highmir.NUle {
 			v = c.term(TUle, true, a, b, 0)
+		} else if op == highmir.NSlt {
+			v = c.term(TSlt, true, a, b, 0)
+		} else if op == highmir.NSle {
+			v = c.term(TSle, true, a, b, 0)
+		} else if op >= highmir.NBand && op <= highmir.NShr {
+			v = c.bitwise(g, &n, a, b)
+		} else if op == highmir.NConv {
+			v, facts = c.convert(g, &n, id, a, facts)
 		} else if op == highmir.NEq {
 			v = c.term(TEq, true, a, b, 0)
 		} else if op == highmir.NNe {
@@ -373,7 +498,9 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 		} else if op == highmir.NAdd || op == highmir.NSub || op == highmir.NMul {
 			k := op - highmir.NAdd
 			if n.Mode == highmir.ModeTrap {
-				fits := c.term(TAddFit+k, true, a, b, 0)
+				fit := TAddFit
+				if highmir.IsSigned(g.TypeOf(n.Dst)) { fit = TAddFitS }
+				fits := c.term(fit+k, true, a, b, 0)
 				c.oblige(ObOverflow, id, 0, facts, fits, 0)
 				facts = c.know(facts, fits, 0)
 			}
@@ -404,7 +531,7 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 				facts = c.know(facts, goal, 0)
 			}
 			c.point(g, &n, id, facts)
-			v = c.term(TVar, isBoolType(g, g.TypeOf(n.Dst)), 0, 0, 0)
+			v = c.unknown(g, g.TypeOf(n.Dst))
 			res := g.Funcs[n.Callee].Result
 			if g.KindOf(res) == highmir.TKRefined {
 				facts = c.know(facts, c.pred(g, g.Types[res].Pred, v, src, n.ArgStart, highmir.MaxDepth), src)
@@ -412,13 +539,13 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 		} else if op == highmir.NRead || op == highmir.NWrite {
 			ln := g.Types[g.TypeOf(n.A)].Len
 			if g.KindOf(g.TypeOf(n.A)) == highmir.TKRef {
-				c.oblige(ObMemory, id, 0, facts, c.unknown(true), 0)
-			} else if ln <= 255 {
-				in := c.term(TUlt, true, b, c.term(TConst, false, ln, 0, 0), 0)
+				c.oblige(ObMemory, id, 0, facts, c.unknown(g, highmir.TBool), 0)
+			} else if u64(ln) <= highmir.Greatest(g.Erase(g.TypeOf(n.B))) {
+				in := c.term(TUlt, true, b, c.number(u64(ln), c.Terms[b].Bits), 0)
 				c.oblige(ObBounds, id, 0, facts, in, 0)
 				facts = c.know(facts, in, 0)
 			}
-			if op == highmir.NRead { v = c.term(TVar, isBoolType(g, g.TypeOf(n.Dst)), 0, 0, 0) }
+			if op == highmir.NRead { v = c.unknown(g, g.TypeOf(n.Dst)) }
 		}
 		if n.Dst != 0 { c.env[n.Dst] = v }
 		id = n.Next
@@ -443,6 +570,7 @@ func (c *VC) leave(inner u32, outer u32, cond u32, facts u32) u32 {
 // false when a table is full; then nothing about the function is known.
 func (c *VC) Generate(g const *highmir.Graph, f u32) bool {
 	c.TermCount = 1
+	c.Terms[0] = Term{Bits: 8}
 	c.FactCount = 1
 	c.ObCount = 0
 	c.Full = false
@@ -459,9 +587,9 @@ func (c *VC) Generate(g const *highmir.Graph, f u32) bool {
 		p := g.Param(f, k)
 		ty := g.TypeOf(p)
 		base := g.Erase(ty)
-		var number u32 = 0 // only u8 and bool parameters can be shown as a counterexample
-		if base == highmir.TU8 || base == highmir.TBool { number = k + 1 }
-		c.env[p] = c.term(TVar, isBoolType(g, ty), number, 0, 0)
+		var number u32 = 0 // only integer and bool parameters can be shown as a counterexample
+		if highmir.IsInt(base) || base == highmir.TBool { number = k + 1 }
+		c.env[p] = c.wide(TVar, bitsOf(g, ty), isBoolType(g, ty), number, 0, 0)
 		// The caller proves or checks this predicate before the body starts.
 		if g.KindOf(ty) == highmir.TKRefined {
 			facts = c.know(facts, c.pred(g, g.Types[ty].Pred, c.env[p], 0, 0, highmir.MaxDepth), 0)
@@ -479,7 +607,7 @@ func KindName(kind u8) string {
 	if kind == ObYield { return "if result" }
 	if kind == ObOverflow { return "overflow" }
 	if kind == ObBounds { return "array index" }
-	if kind == ObRem { return "remainder by 0" }
+	if kind == ObRem { return "division by 0" }
 	if kind == ObMemory { return "use of an object" }
 	if kind == ObSize { return "buffer size" }
 	if kind == ObInit { return "first value of a loop" }

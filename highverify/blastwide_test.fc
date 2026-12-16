@@ -1,0 +1,91 @@
+package highverify with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fsolve/cdcl"
+)
+
+// exact gives the value of a term from the integer rules of highmir, which have their own
+// test against results from outside the compiler.
+func exact(op u8, ty u32, a u64, b u64) (u64, bool) {
+	un := ty
+	if op == TShl { return highmir.Arith(highmir.NShl, ty, a, b) }
+	if op == TShr || op == TSar { return highmir.Arith(highmir.NShr, ty, a, b) }
+	if op == TBand { return a & b, true }
+	if op == TBor { return a | b, true }
+	if op == TBxor { return a ^ b, true }
+	if op == TUlt || op == TSlt { return flag(op == TSlt && i64(a) < i64(b) || op == TUlt && a < b), false }
+	if op == TUle || op == TSle { return flag(op == TSle && i64(a) <= i64(b) || op == TUle && a <= b), false }
+	if op == TEq { return flag(a == b), false }
+	how := highmir.NAdd
+	if op == TSub || op == TSubFit || op == TSubFitS { how = highmir.NSub }
+	if op == TMul || op == TMulFit || op == TMulFitS { how = highmir.NMul }
+	v, fits := highmir.Arith(how, un, a, b)
+	if op >= TAddFit && op <= TMulFitS { return flag(fits), false }
+	return v, true
+}
+
+func flag(b bool) u64 { if b { return 1 }; return 0 }
+
+func (c *VC) sure(t u32, k u64, bits u8) u32 {
+	n := c.number(k, bits)
+	return c.term(TAnd, true, c.term(TUle, true, t, n, 0), c.term(TUle, true, n, t, 0), 0)
+}
+
+func TestWideClausesOfEveryOperation(t *testing.T) {
+	none := [1][32]byte{[32]byte{}}
+	var seed u64 = 88172645463325252
+	for ty := highmir.TU8; ty <= highmir.TI64; ty++ {
+		if !highmir.IsInt(ty) { continue }
+		bits := u8(highmir.Bits(ty))
+		signed := highmir.IsSigned(ty)
+		for op := TUlt; op <= TSar; op++ {
+			if op == TAnd || op == TOr || op == TNot || op == TIte { continue }
+			if signed && (op == TUlt || op == TUle || op == TAddFit || op == TSubFit || op == TMulFit || op == TShr) { continue }
+			if !signed && (op == TSlt || op == TSle || op == TAddFitS || op == TSubFitS || op == TMulFitS || op == TSar) { continue }
+			for round := u32(0); round < 24; round++ {
+				seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
+				a := highmir.Extend(ty, seed)
+				b := highmir.Extend(ty, seed>>11)
+				if round%3 == 0 { b = highmir.Extend(ty, b & 7) }
+				if round%4 == 1 { a = highmir.Greatest(ty) }
+				if round%4 == 2 { a = highmir.Least(ty) }
+				if round%5 == 1 { b = highmir.Extend(ty, 0xFFFFFFFFFFFFFFFF) }
+				if round%5 == 2 { b = a }
+				shift := op == TShl || op == TShr || op == TSar
+				var bb u8 = bits
+				if shift { b = b & 127; bb = 8; if round%2 == 0 { b = b & (u64(bits) - 1) } }
+				tv.TermCount = 1
+				tv.FactCount = 1
+				tv.Full = false
+				x := tv.wide(TVar, bits, false, 1, 0, 0)
+				y := tv.wide(TVar, bb, false, 2, 0, 0)
+				want, number := exact(op, ty, a, b)
+				r := tv.term(op, !number, x, y, 0)
+				facts := tv.know(0, tv.sure(x, a, bits), 0)
+				facts = tv.know(facts, tv.sure(y, b, bb), 0)
+				goal := r
+				other := r
+				if number {
+					goal = tv.sure(r, want, bits)
+					other = tv.sure(r, want^1, bits)
+				} else if want == 0 { goal = tv.term(TNot, true, r, 0, 0) } else { other = tv.term(TNot, true, r, 0, 0) }
+				good := Obligation{Kind: ObRefine, Facts: facts, Goal: goal}
+				bad := Obligation{Kind: ObRefine, Facts: facts, Goal: other}
+				if !tc.Build(&tv, &good, none[:]) || !tb.Build(&tv, &good, &tc) || ts.Solve(&tb.F, 5000) != cdcl.Unsat { fault(t, "the right result must be forced", op, ty, a, b); return }
+				if !tc.Build(&tv, &bad, none[:]) || !tb.Build(&tv, &bad, &tc) || ts.Solve(&tb.F, 5000) != cdcl.Sat { fault(t, "a wrong result must be refused", op, ty, a, b); return }
+			}
+		}
+	}
+}
+
+func fault(t *testing.T, what string, op u8, ty u32, a u64, b u64) {
+	var s [200]byte
+	n := usize(0)
+	v := [4]u64{u64(op), u64(ty), a, b}
+	ir.BufAppendStr(s[:], &n, what)
+	for k := usize(0); k < 4; k++ { ir.BufAppendStr(s[:], &n, " "); ir.BufAppendU64(s[:], &n, v[k]) }
+	t.Error(string(s[:n]))
+}

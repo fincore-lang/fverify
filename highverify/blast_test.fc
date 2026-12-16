@@ -51,9 +51,9 @@ func TestClausesOfEveryOperation(t *testing.T) {
 			tv.TermCount = 1
 			tv.FactCount = 1
 			tv.Full = false
-			x := tv.term(TVar, logic || op == TIte, 1, 0, 0)
-			y := tv.term(TVar, logic, 2, 0, 0)
-			z := tv.term(TVar, false, 3, 0, 0)
+			x := tv.named(logic || op == TIte, 1)
+			y := tv.named(logic, 2)
+			z := tv.named(false, 3)
 			var kb u32 = y
 			var kc u32 = 0
 			if op == TNot { kb = 0 }
@@ -73,12 +73,17 @@ func TestClausesOfEveryOperation(t *testing.T) {
 	}
 }
 
+func (c *VC) named(isBool bool, k u32) u32 {
+	if isBool { return c.wide(TVar, 1, true, k, 0, 0) }
+	return c.wide(TVar, 8, false, k, 0, 0)
+}
+
 // same is `t == k`. For bool it avoids TEq, so that TEq is not tested with itself.
 func (c *VC) same(t u32, k u32) u32 {
 	if c.Terms[t].Bool {
 		if k != 0 { return t }
 		return c.term(TNot, true, t, 0, 0)
 	}
-	n := c.term(TConst, false, k, 0, 0)
+	n := c.number(u64(k), 8)
 	return c.term(TAnd, true, c.term(TUle, true, t, n, 0), c.term(TUle, true, n, t, 0), 0)
 }

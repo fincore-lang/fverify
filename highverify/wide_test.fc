@@ -1,0 +1,79 @@
+package highverify_test with Globals
+
+// Stage A8.0: contracts and bounds with 16, 32 and 64 bits.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+const big u64 = 4294967296 // 2^32
+
+func at(cmp string) string {
+	n := usize(0)
+	parts := [3]string{"func @at(%0: {usize | ule(self, 4294967296)}, %1: usize) -> usize {\n  %2: bool = ", cmp, " %1, %0\n  %3: usize = if %2 {\n    %4: {usize | ult(self, 4294967296)} = refine %1\n    yield %4\n  } else {\n    yield %0\n  }\n  ret %3\n}\n"}
+	for i := usize(0); i < 3; i++ {
+		b := const []byte(parts[i])
+		for k := usize(0); k < len(b); k++ { src[n] = b[k]; n++ }
+	}
+	return string(src[:n])
+}
+
+// The acceptance test of A8.0: an index below n for n up to 2^32.
+func TestIndexAtTwoToThe32(t *testing.T) {
+	_ = prove(t, at("ult"), "at", Budget)
+	expect(t, 0, highverify.ObRefine, highverify.Proven, 0, "i < n")
+	f := prove(t, at("ule"), "at", Budget)
+	expect(t, 0, highverify.ObRefine, highverify.Disproved, 0, "i <= n")
+	r := rep.Results[0]
+	if r.Args[0] != big || r.Args[1] != big { t.Error("the only counterexample is i = n = 2^32") }
+	args := [2]u64{r.Args[0], r.Args[1]}
+	if o := it.Run(&g, f, args[:], 100); o.Status != highmir.RunTrap || o.Trap != highmir.TrapRefine { t.Error("the interpreter must confirm it") }
+	// With 32 bits the number does not exist: i + 1 wraps at the last one.
+	_ = prove(t, "func @f(%0: u32) -> u32 {\n  %1: u32 = const 1\n  %2: u32 = add.trap %0, %1\n  ret %2\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObOverflow, highverify.Disproved, 0, "overflow of u32")
+	if rep.Results[0].Args[0] != big-1 { t.Error("2^32-1") }
+}
+
+func TestWideLoops(t *testing.T) {
+	_ = analyse(t, "func @count(%0: {usize | ule(self, 4294967296)}) -> usize {\n  %1: usize = const 0\n  %2: usize = const 1\n  %3: usize = loop (%4: usize = %1) {\n    %5: bool = ult %4, %0\n    if %5 {\n      %6: usize = add.trap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n", "count", Budget)
+	x := an.Loops[0]
+	if x.Status != highverify.Proven || x.Backs != big || x.Step != 1 || !x.Up { t.Error("2^32 iterations") }
+	// A signed counter from -10 to 100000 with step 3: 33337 steps.
+	_ = analyse(t, "func @count() -> i32 {\n  %0: i32 = const -10\n  %1: i32 = const 3\n  %2: i32 = const 100000\n  %3: i32 = loop (%4: i32 = %0) {\n    %5: bool = slt %4, %2\n    if %5 {\n      %6: i32 = add.trap %4, %1\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n", "count", Budget)
+	x = an.Loops[0]
+	if x.Status != highverify.Proven || x.Backs != 33337 || x.Step != 3 || !x.Signed { t.Error("signed counter") }
+	none := [0]u64{}
+	if o := it.Run(&g, 0, none[:], 1000000); o.Status != highmir.RunOk || o.Value != 100001 { t.Error("the counter in the interpreter") }
+	// All numbers of 64 bits: there is a bound, and it is the largest one.
+	_ = analyse(t, "func @count(%0: u64) -> u64 {\n  %1: u64 = const 0\n  %2: u64 = const 1\n  %3: u64 = loop (%4: u64 = %1) {\n    %5: bool = ult %4, %0\n    if %5 {\n      %6: u64 = add.wrap %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n", "count", Budget)
+	if an.Loops[0].Status != highverify.Proven || an.Loops[0].Backs != 0xFFFFFFFFFFFFFFFF { t.Error("u64") }
+}
+
+func TestWideRecursionAndMemory(t *testing.T) {
+	_ = analyse(t, "func @down(%0: {u32 | ule(self, 1000)}) -> u32 {\n  %1: u32 = const 0\n  %2: bool = eq %0, %1\n  %3: u32 = if %2 {\n    yield %1\n  } else {\n    %4: u32 = const 1\n    %5: u32 = sub.trap %0, %4\n    %6: u32 = call @down(%5)\n    yield %6\n  }\n  ret %3\n}\n", "down", Budget)
+	if an.Funcs[0].Status != highverify.Proven || an.Funcs[0].Depth != 1001 { t.Error("depth") }
+	// A buffer of up to 100000 elements of 8 bytes.
+	_ = analyse(t, "func @f(%0: {usize | ule(self, 100000)}) -> u8 {\n  %1: ref = new_buf %0 x 8\n  %2: usize = const 0\n  %3: u8 = const 1\n  write %1[%2], %3\n  ret %3\n}\n", "f", Budget)
+	if m := an.Funcs[0].Mem; m.Status != highverify.Proven || m.Peak[0] != 800000 { t.Error("size of the buffer") }
+	_ = analyse(t, "func @f(%0: usize) -> u8 {\n  %1: ref = new_buf %0 x 8\n  %2: u8 = const 1\n  ret %2\n}\n", "f", Budget)
+	if an.Funcs[0].Mem.Status != highverify.Disproved { t.Error("the size overflows") }
+}
+
+func TestWideConversionsAndDivision(t *testing.T) {
+	_ = prove(t, "func @f(%0: {i64 | and(sle(-128, self), sle(self, 127))}, %1: i64) -> i8 {\n  %2: i8 = convert.trap %0\n  %3: i8 = convert.trap %1\n  ret %3\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObOverflow, highverify.Proven, 0, "the contract gives the range")
+	expect(t, 1, highverify.ObOverflow, highverify.Disproved, 0, "any i64")
+	_ = prove(t, "func @f(%0: i32) -> u64 {\n  %1: u64 = convert.trap %0\n  ret %1\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObOverflow, highverify.Disproved, 0, "a negative number is no u64")
+	if i64(rep.Results[0].Args[0]) >= 0 { t.Error("the counterexample must be negative") }
+	_ = prove(t, "func @f(%0: usize, %1: {usize | ne(self, 0)}) -> {usize | ult(self, %1)} {\n  %2: usize = rem %0, %1\n  ret %2\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObRem, highverify.Proven, 0, "divisor")
+	if rep.Results[1].Status != highverify.Proven { if rep.Results[1].Status == highverify.Disproved { t.Error("dis") }; t.Error(highverify.WhyText(rep.Results[1].Why)) }
+	expect(t, 1, highverify.ObResult, highverify.Proven, 0, "a % b < b")
+	_ = prove(t, "func @f(%0: u64) -> {u64 | ule(self, 1844674407370955161)} {\n  %1: u64 = const 10\n  %2: u64 = div %0, %1\n  ret %2\n}\n", "f", Budget)
+	expect(t, 1, highverify.ObResult, highverify.Proven, 0, "a / 10")
+	_ = prove(t, "func @f(%0: u64, %1: {u8 | ult(self, 64)}) -> {u64 | ne(self, 0)} {\n  %2: u64 = const 1\n  %3: u64 = shl %2, %1\n  ret %3\n}\n", "f", Budget)
+	expect(t, 0, highverify.ObResult, highverify.Proven, 0, "1 << n is not 0")
+}

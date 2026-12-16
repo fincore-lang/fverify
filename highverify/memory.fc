@@ -325,7 +325,7 @@ func (x *Analysis) collect(g const *highmir.Graph, f u32) {
 			it.held = x.inMemory(o)
 			it.size[Slots] = 1
 			if n.Op == highmir.NNewObj { it.size[Bytes] = u64(n.Imm) * highmir.FieldBytes } else {
-				it.size[Bytes] = u64(x.upper(p.Facts, p.Term)) * u64(n.Imm)
+				it.size[Bytes] = times(x.upper(p.Facts, p.Term), u64(n.Imm))
 				for k := u32(0); k < vc.ObCount; k++ {
 					ob := vc.Obs[k]
 					if ob.Kind != ObSize || ob.Node != p.Node { continue }
@@ -529,10 +529,14 @@ func (x *Analysis) costOf(g const *highmir.Graph, r u32, depth u32) costs decrea
 func mul(a u64, b u64) u64 { return times(a, b) }
 
 // BoundHolds checks the candidate Peak(j) = p*j and Ret(j) = r*j against every clause of the
-// group that was analysed last, for all levels up to `depth`.
+// group that was analysed last, for all levels up to `depth`. Both sides of a clause are linear
+// in j, so it holds for all levels when it holds for the first and for the last one.
 func (x const *Analysis) BoundHolds(d usize, depth u32, p u64, r u64) bool {
 	if d > 1 { return false }
-	for j := u64(1); j <= u64(depth) && j <= 256; j++ {
+	if depth == 0 { return false }
+	for end := u32(0); end < 2; end++ {
+		var j u64 = 1
+		if end == 1 { j = u64(depth) }
 		for i := usize(0); i < x.mem.clauseCnt && i < maxClauses; i++ {
 			c := &x.mem.clauses[i]
 			need := plus(c.own[d], times(c.groups, times(r, j-1)))
@@ -542,7 +546,7 @@ func (x const *Analysis) BoundHolds(d usize, depth u32, p u64, r u64) bool {
 			if need == Endless || need > have { return false }
 		}
 	}
-	return depth > 0 && depth <= 256
+	return true
 }
 
 // candidate returns the smallest p and r that can satisfy the clauses.

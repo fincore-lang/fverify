@@ -1,12 +1,15 @@
 // Bounds of loops and termination (`highverify/loops.fc`), stages A4.2 and A4.4.
 //
-// A loop has a measure when one u8 carried value changes strictly in one direction at every
+// A loop has a measure when one integer carried value changes strictly in one direction at every
 // `next`. "Strictly" is proven for the machine value: if i + 1 can wrap to 0, there is no
 // proof. The values of a measure are different, so a range and a step bound their number.
 //
-// A recursive group has a measure when each function has one u8 parameter, and each call
+// A recursive group has a measure when each function has one unsigned parameter, and each call
 // inside the group passes a smaller value than the parameter of its caller. The lower bound
 // is 0, because the numbers are unsigned.
+//
+// Bounds of a signed number are positions in its range: 0 is the smallest number. Positions
+// keep the order and the distances. A count that does not fit in 64 bits is Endless.
 //
 // Every answer "yes" of the solver has a certificate that fsolve/rup accepts. A loop is
 // Disproved only when the interpreter came back to an earlier state of it. Termination means
@@ -36,12 +39,13 @@ type LoopInfo struct {
 	Node    u32
 	Status  u8 // Proven: at most Backs repetitions; Disproved: endless for Args
 	Why     u8
-	Backs   u32 // how many times `next` can run; the body starts at most Backs+1 times
+	Backs   u64 // how many times `next` can run; the body starts at most Backs+1 times
 	Carried u32 // the measure
 	Up      bool
-	Step    u32 // smallest change
-	Base    u32 // bound of its first value: the lowest if Up, else the highest
-	Args    [MaxArgsShown]u8
+	Signed  bool
+	Step    u64 // smallest change
+	Base    u64 // position of the bound of its first value: the lowest if Up, else the highest
+	Args    [MaxArgsShown]u64
 	ArgN    u32
 }
 
@@ -54,7 +58,7 @@ type FuncInfo struct {
 	LoopCnt u32
 	Recursive bool
 	Param   u32 // measure of a recursive function
-	Depth   u32 // largest number of nested calls of the group, 1 without recursion
+	Depth   u32 // largest number of nested calls of the group, 1 without recursion, 0 if not known
 	Mem     Memory // see memory.fc
 }
 
@@ -101,39 +105,59 @@ func (x *Analysis) compare(facts u32, op u8, a u32, b u32) u8 {
 	return r
 }
 
-func (x *Analysis) number(k u32) u32 { return x.W.vc.term(TConst, false, k, 0, 0) }
+// at is the number with position `k` in the range of term `t`.
+func (x *Analysis) at(t u32, k u64, signed bool) u32 {
+	bits := x.W.vc.Terms[t].Bits
+	if signed { k = k ^ (u64(1) << u64((bits-1)&63)) }
+	return x.W.vc.number(k, bits)
+}
 
-func (x *Analysis) atMost(facts u32, t u32, k u32) bool {
+func less(op u8, signed bool) u8 {
+	if signed { if op == TUlt { return TSlt }; return TSle }
+	return op
+}
+
+func (x const *Analysis) top(t u32) u64 {
+	bits := x.W.vc.Terms[t].Bits
+	if bits >= 64 { return 0xFFFFFFFFFFFFFFFF }
+	return (u64(1) << u64(bits)) - 1
+}
+
+func (x *Analysis) atMost(facts u32, t u32, k u64, signed bool) bool {
 	top := x.W.vc.TermCount
-	r := x.compare(facts, TUle, t, x.number(k)) == askYes
+	r := x.compare(facts, less(TUle, signed), t, x.at(t, k, signed)) == askYes
 	x.W.vc.TermCount = top
 	return r
 }
 
-func (x *Analysis) atLeast(facts u32, t u32, k u32) bool {
+func (x *Analysis) atLeast(facts u32, t u32, k u64, signed bool) bool {
 	top := x.W.vc.TermCount
-	r := x.compare(facts, TUle, x.number(k), t) == askYes
+	r := x.compare(facts, less(TUle, signed), x.at(t, k, signed), t) == askYes
 	x.W.vc.TermCount = top
 	return r
 }
 
 // upper returns a proven upper bound: the smallest one, unless a query had no answer.
-func (x *Analysis) upper(facts u32, t u32) u32 {
-	var lo u32 = 0
-	var hi u32 = 255
-	for step := u32(0); step < 8 && lo < hi; step++ {
-		mid := (lo + hi) / 2
-		if x.atMost(facts, t, mid) { hi = mid } else { lo = mid + 1 }
+func (x *Analysis) upper(facts u32, t u32) u64 { return x.upperOf(facts, t, false) }
+
+func (x *Analysis) upperOf(facts u32, t u32, signed bool) u64 {
+	var lo u64 = 0
+	hi := x.top(t)
+	for step := u32(0); step < 64 && lo < hi; step++ {
+		mid := lo + (hi-lo)/2
+		if x.atMost(facts, t, mid, signed) { hi = mid } else { lo = mid + 1 }
 	}
 	return hi
 }
 
-func (x *Analysis) lower(facts u32, t u32) u32 {
-	var lo u32 = 0
-	var hi u32 = 255
-	for step := u32(0); step < 8 && lo < hi; step++ {
-		mid := (lo + hi + 1) / 2
-		if x.atLeast(facts, t, mid) { lo = mid } else { hi = mid - 1 }
+func (x *Analysis) lower(facts u32, t u32) u64 { return x.lowerOf(facts, t, false) }
+
+func (x *Analysis) lowerOf(facts u32, t u32, signed bool) u64 {
+	var lo u64 = 0
+	hi := x.top(t)
+	for step := u32(0); step < 64 && lo < hi; step++ {
+		mid := hi - (hi-lo)/2
+		if x.atLeast(facts, t, mid, signed) { lo = mid } else { hi = mid - 1 }
 	}
 	return lo
 }
@@ -141,13 +165,13 @@ func (x *Analysis) lower(facts u32, t u32) u32 {
 // impossible reports whether the facts contradict each other: the place is never reached.
 func (x *Analysis) impossible(facts u32) bool {
 	top := x.W.vc.TermCount
-	r := x.ask(facts, x.W.vc.term(TConst, true, 0, 0, 0)) == askYes
+	r := x.ask(facts, x.W.vc.truth(0)) == askYes
 	x.W.vc.TermCount = top
 	return r
 }
 
 // stride returns the largest proven c with big - small >= c. `small < big` is proven.
-func (x *Analysis) stride(facts u32, small u32, big u32) u32 {
+func (x *Analysis) stride(facts u32, small u32, big u32) u64 {
 	top := x.W.vc.TermCount
 	c := x.lower(facts, x.W.vc.term(TSub, false, big, small, 0))
 	x.W.vc.TermCount = top
@@ -161,9 +185,9 @@ func (x *Analysis) carried(l u32, k u32) u32 {
 }
 
 // steps is the number of values in lo..hi with distance `c`.
-func steps(lo u32, hi u32, c u32) u32 {
+func steps(lo u64, hi u64, c u64) u64 {
 	if lo > hi || c == 0 { return 0 }
-	return (hi-lo)/c + 1
+	return plus((hi-lo)/c, 1)
 }
 
 // repeats bounds how many different iterations of loop `l` can reach a place with `facts`.
@@ -172,10 +196,9 @@ func (x *Analysis) repeats(l u32, info const *LoopInfo, facts u32) u64 {
 	if info.Status != Proven { return Endless }
 	if info.Backs == 0 { return 1 }
 	t := x.carried(l, info.Carried)
-	var n u32 = 0
-	if info.Up { n = steps(info.Base, x.upper(facts, t), info.Step) } else { n = steps(x.lower(facts, t), info.Base, info.Step) }
-	if n > info.Backs+1 { n = info.Backs + 1 }
-	return u64(n)
+	var n u64 = 0
+	if info.Up { n = steps(info.Base, x.upperOf(facts, t, info.Signed), info.Step) } else { n = steps(x.lowerOf(facts, t, info.Signed), info.Base, info.Step) }
+	return least(n, plus(info.Backs, 1))
 }
 
 // measure tries carried value `k` of loop `l` in one direction. It returns false when the
@@ -183,7 +206,9 @@ func (x *Analysis) repeats(l u32, info const *LoopInfo, facts u32) u64 {
 func (x *Analysis) measure(g const *highmir.Graph, f u32, l u32, k u32, up bool, info *LoopInfo) bool {
 	vc := &x.W.vc
 	cur := x.carried(l, k)
-	var c u32 = 255
+	c := x.top(cur)
+	n := g.Nodes[info.Node]
+	signed := highmir.IsSigned(g.Erase(g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k])))
 	for i := u32(0); i < vc.BackCount; i++ {
 		if vc.Backs[i].Loop != l { continue }
 		to := vc.Listed[vc.Backs[i].First+k]
@@ -191,7 +216,7 @@ func (x *Analysis) measure(g const *highmir.Graph, f u32, l u32, k u32, up bool,
 		small := cur
 		big := to
 		if !up { small = to; big = cur }
-		a := x.compare(facts, TUlt, small, big)
+		a := x.compare(facts, less(TUlt, signed), small, big)
 		if a == askNo {
 			var r Result
 			out := x.W.replay(g, f, &r)
@@ -206,29 +231,30 @@ func (x *Analysis) measure(g const *highmir.Graph, f u32, l u32, k u32, up bool,
 		if s := x.stride(facts, small, big); s < c { c = s }
 	}
 	first := vc.Listed[vc.Loops[l].First+k]
-	var base u32 = 0
-	if up { base = x.lower(vc.Loops[l].Facts, first) } else { base = x.upper(vc.Loops[l].Facts, first) }
+	var base u64 = 0
+	if up { base = x.lowerOf(vc.Loops[l].Facts, first, signed) } else { base = x.upperOf(vc.Loops[l].Facts, first, signed) }
 	// `next` runs in different iterations, so the values at all of them are different too.
-	var lo u32 = 255
-	var hi u32 = 0
+	lo := x.top(cur)
+	var hi u64 = 0
 	seen := false
 	for i := u32(0); i < vc.BackCount; i++ {
 		if vc.Backs[i].Loop != l || x.impossible(vc.Backs[i].Facts) { continue }
 		seen = true
 		if up {
 			lo = base
-			if h := x.upper(vc.Backs[i].Facts, cur); h > hi { hi = h }
+			if h := x.upperOf(vc.Backs[i].Facts, cur, signed); h > hi { hi = h }
 		} else {
 			hi = base
-			if h := x.lower(vc.Backs[i].Facts, cur); h < lo { lo = h }
+			if h := x.lowerOf(vc.Backs[i].Facts, cur, signed); h < lo { lo = h }
 		}
 	}
-	var n u32 = 0
-	if seen { n = steps(lo, hi, c) }
-	if info.Status == Proven && info.Backs <= n { return true }
+	var count u64 = 0
+	if seen { count = steps(lo, hi, c) }
+	if info.Status == Proven && info.Backs <= count { return true }
 	info.Status = Proven
 	info.Why = WhyNone
-	info.Backs = n
+	info.Backs = count
+	info.Signed = signed
 	info.Carried = k
 	info.Up = up
 	info.Step = c
@@ -245,7 +271,7 @@ func (x *Analysis) loop(g const *highmir.Graph, f u32, l u32, info *LoopInfo) {
 	x.short = false
 	n := g.Nodes[info.Node]
 	for k := u32(0); k < n.ArgCount && info.Status != Disproved; k++ {
-		if g.Erase(g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k])) != highmir.TU8 { continue }
+		if !highmir.IsInt(g.Erase(g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k]))) { continue }
 		_ = x.measure(g, f, l, k, true, info)
 		if info.Status != Disproved { _ = x.measure(g, f, l, k, false, info) }
 	}
@@ -254,8 +280,8 @@ func (x *Analysis) loop(g const *highmir.Graph, f u32, l u32, info *LoopInfo) {
 
 func (x const *Analysis) target(node u32, h u32) bool { return x.Rel.May(RTarget, node, h, 0) }
 
-// isU8 reports whether parameter `k` can be a measure.
-func isU8(g const *highmir.Graph, f u32, k u32) bool { return k < g.Funcs[f].ParamCount && g.Erase(g.TypeOf(g.Param(f, k))) == highmir.TU8 }
+// isMeasure reports whether parameter `k` can be a measure.
+func isMeasure(g const *highmir.Graph, f u32, k u32) bool { return k < g.Funcs[f].ParamCount && highmir.IsUnsigned(g.Erase(g.TypeOf(g.Param(f, k)))) }
 
 func (x *Analysis) paramTerm(g const *highmir.Graph, f u32, k u32) u32 { return x.W.vc.env[g.Param(f, k)] }
 
@@ -271,9 +297,9 @@ func (x *Analysis) calls(g const *highmir.Graph, f u32) bool {
 			if usize(x.edgeCnt) >= MaxEdges { return false }
 			e := edge{From: f, To: h, Node: p.Node}
 			for a := u32(0); a < maxMeasured; a++ {
-				if !isU8(g, f, a) { continue }
+				if !isMeasure(g, f, a) { continue }
 				for b := u32(0); b < maxMeasured; b++ {
-					if isU8(g, h, b) && x.compare(p.Facts, TUlt, vc.Listed[p.First+b], x.paramTerm(g, f, a)) == askYes { e.Less[a] |= u8(1) << u8(b) }
+					if isMeasure(g, h, b) && vc.Terms[vc.Listed[p.First+b]].Bits == vc.Terms[x.paramTerm(g, f, a)].Bits && x.compare(p.Facts, TUlt, vc.Listed[p.First+b], x.paramTerm(g, f, a)) == askYes { e.Less[a] |= u8(1) << u8(b) }
 				}
 			}
 			x.edges[x.edgeCnt] = e
@@ -312,7 +338,7 @@ func (x *Analysis) descend(g const *highmir.Graph, f u32) {
 		for i := usize(0); i < n; i++ {
 			pick[who[i]] = c % maxMeasured
 			c = c / maxMeasured
-			if !isU8(g, who[i], pick[who[i]]) { ok = false }
+			if !isMeasure(g, who[i], pick[who[i]]) { ok = false }
 		}
 		if c != 0 { break }
 		for i := u32(0); i < x.edgeCnt && ok; i++ {
@@ -333,9 +359,9 @@ func (x *Analysis) descend(g const *highmir.Graph, f u32) {
 		return
 	}
 	// All nested calls have different measures between `lo` and `hi`.
-	var hi u32 = 0
-	var lo u32 = 255
-	var c u32 = 255
+	var hi u64 = 0
+	var lo u64 = 0xFFFFFFFFFFFFFFFF
+	var c u64 = 0xFFFFFFFFFFFFFFFF
 	for i := usize(0); i < n; i++ {
 		h := who[i]
 		if !x.W.vc.Generate(g, h) { continue }
@@ -353,8 +379,10 @@ func (x *Analysis) descend(g const *highmir.Graph, f u32) {
 			}
 		}
 	}
-	depth := steps(lo, hi, c)
-	if depth == 0 { depth = 1 }
+	deep := steps(lo, hi, c)
+	if deep == 0 { deep = 1 }
+	var depth u32 = 0
+	if deep <= 0xFFFFFFFF { depth = u32(deep) }
 	for i := usize(0); i < n; i++ {
 		x.Funcs[who[i]].Recursive = true
 		x.Funcs[who[i]].Param = pick[who[i]]
