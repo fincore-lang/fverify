@@ -6,6 +6,7 @@ import (
 	"std/testing"
 	"github.com/fincore-lang/fmir/eval"
 	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/tasks"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fverify/highverify"
 )
@@ -392,4 +393,13 @@ func TestLiveObjectsDoNotShareASlot(t *testing.T) {
 	tg := prefer(highmir.PlaceArena)
 	if !pn.Choose(&g, &an, f, &tg) || placeOf(0) != highmir.PlaceArena || placeOf(1) != highmir.PlaceArena || pn.Sites[1].Options[pn.Sites[1].Chosen].Scope != 0 || pn.Refused[highverify.RejNested] == 0 { t.Error("both buffers belong to the outer arena") }
 	if lowered(t, &tg) { allSame(t, 0, 255, 0) }
+}
+
+// Regions and tasks are not analysed yet. Every answer must stay open, and no plan is made.
+func TestTasksAreUnknownToTheAnalyses(t *testing.T) {
+	for i := u32(0); i < tasks.Count; i++ {
+		if !highmir.Parse(const []byte(tasks.Text(i)), &g, &p) || !an.Run(&g, 0, Budget) { t.Error("run"); return }
+		tg := target()
+		if an.Rel.Complete || an.Funcs[0].Status != highverify.Unknown || an.Funcs[0].Mem.Status != highverify.Unknown || pn.Choose(&g, &an, 0, &tg) { t.Error("nothing is known") }
+	}
 }

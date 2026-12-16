@@ -224,6 +224,7 @@ func TestFullLoopTableGivesNoMemoryBound(t *testing.T) {
 		}
 		g.Ret(r, arg)
 	}
+	g.InferEffects()
 	if !highmir.Validate(&g, &chk) || !an.Run(&g, 2, Budget) { t.Error("run") }
 	ends(t, 2, highverify.Unknown, highverify.WhyTooLarge, "full loop table")
 	if an.Funcs[2].Mem.Status != highverify.Unknown || an.Funcs[2].Mem.Why != highverify.WhyTooLarge || an.Funcs[2].Mem.Peak[B] != highverify.Endless { t.Error("no bound from missing loop results") }

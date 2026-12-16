@@ -88,6 +88,7 @@ func program() {
 		statements(g.Body(f), f, arg, 2+roll(6), 2, 5)
 		g.Ret(g.Body(f), some())
 	}
+	g.InferEffects()
 }
 
 func TestRandomProgramsStayWithinTheirBounds(t *testing.T) {

@@ -309,6 +309,8 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 		b := c.env[n.B]
 		var v u32 = 0
 		if op == highmir.NYield { return a, facts, true }
+		// Regions and tasks have no rules here yet: nothing is proven about the function.
+		if op >= highmir.NRegion { c.Full = true; return a, facts, true }
 		if op == highmir.NRet {
 			facts = c.enter(g, ObResult, id, g.Funcs[c.fn].Result, a, facts)
 			return a, facts, false
