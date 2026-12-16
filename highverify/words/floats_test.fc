@@ -1,0 +1,43 @@
+package words_test with Globals
+
+// Numbers with a fraction in the proofs: their values are unknown, their patterns are not lost.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/floats"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+func TestProofsAboutFloats(t *testing.T) {
+	// x == x is false for a NaN, and the proof does not claim that it is true.
+	decide(t, "func @f(%0: f64) -> {bool | self} {\n  %1: bool = feq %0, %0\n  ret %1\n}\n", 0)
+	if rep.Total != 1 || rep.Proven != 0 { t.Error("x == x") }
+	// One operation on the same numbers is not one value for the proof: nothing is known.
+	decide(t, "func @f(%0: f64, %1: f64) -> {bool | self} {\n  %2: bool = flt %0, %1\n  %3: bool = flt %0, %1\n  %4: bool = eq %2, %3\n  ret %4\n}\n", 0)
+	if rep.Proven != 0 { t.Error("no rule") }
+	// The pattern goes through structures and back.
+	decide(t, "func @f(%0: {u64 | ult(self, 9)}) -> {u64 | ult(self, 9)} {\n  %1: f64 = reinterpret %0\n  %2: struct(f64, u8) = zero\n  %3: struct(f64, u8) = with %2, 0, %1\n  %4: f64 = field %3, 0\n  %5: u64 = reinterpret %4\n  ret %5\n}\n", 0)
+	if rep.Total != 1 || rep.Proven != 1 { t.Error("the pattern stays") }
+	// A branch on a comparison gives facts about integers only.
+	decide(t, "func @f(%0: f32, %1: {u8 | ult(self, 5)}) -> {u8 | ult(self, 6)} {\n  %2: f32 = const bits 0\n  %3: bool = fle %2, %0\n  %4: u8 = const 1\n  %5: u8 = if %3 {\n    %6: u8 = add.trap %1, %4\n    yield %6\n  } else {\n    yield %1\n  }\n  ret %5\n}\n", 0)
+	if rep.Total != 2 || rep.Proven != 2 { t.Error("integers beside a comparison") }
+}
+
+func TestProgramsWithFloats(t *testing.T) {
+	for i := u32(0); i < floats.Count; i++ {
+		p := floats.Get(i)
+		if !stored(const []byte(p.Text)) { t.Error(p.Name); return }
+		f, _ := g.FindFunc(const []byte("f"))
+		for rule := u8(0); rule < 2; rule++ {
+			lay := highmir.Layout{Word: 64, Align: 8, Float: rule}
+			_ = highverify.VerifyGraph[store.Memory](&mem, &w, &g, lay, Budget, &rep)
+			if !rep.Complete { t.Error(p.Name); t.Error("obligations") }
+			sure := rep.Proven == rep.Total
+			for k := usize(0); k < 4; k++ { if sure && p.Cases[k][2] == floats.Trap { t.Error(p.Name) } }
+			if !an.Run(&g, lay, f, Budget) { t.Error("analysis"); return }
+			for l := u32(0); l < an.LoopCnt; l++ { if an.Loops[l].Status != highverify.Proven { t.Error(p.Name); t.Error("loop") } }
+		}
+	}
+}

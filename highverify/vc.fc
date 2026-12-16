@@ -555,6 +555,9 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 		} else if op == highmir.NSlice || op == highmir.NLoad || op == highmir.NStore {
 			c.oblige(ObMemory, id, 0, facts, c.unknown(g, highmir.TBool), 0)
 			if n.Dst != 0 { v = c.unknown(g, highmir.TRef) }
+		} else if op == highmir.NBits { v = a } else if highmir.IsFloatOp(op) {
+			// No rule of IEEE 754 is known here, only that the operation gives a value.
+			v = c.unknown(g, g.TypeOf(n.Dst))
 		} else if op == highmir.NNil || op == highmir.NGlobalLoad || op == highmir.NFuncRef || op == highmir.NDatalog {
 			v = c.unknown(g, highmir.TRef)
 		} else if op == highmir.NCallInd {
