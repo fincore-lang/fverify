@@ -136,6 +136,7 @@ type PointRec struct {
 type VC struct {
 	Terms     [MaxTerms]Term // 0 is reserved
 	TermCount u32
+	vars      [MaxTerms]u64 // the unknown values below a term, as a set of 64 places
 	known     [termHash]u32 // last term with this hash; it can be removed or replaced
 	Facts     [MaxFacts]Fact // 0 = empty list
 	FactCount u32
@@ -183,6 +184,9 @@ func (c *VC) wide(op u8, bits u8, isBool bool, a u32, b u32, d u32) u32 {
 	if usize(c.TermCount) >= MaxTerms { c.Full = true; return 1 }
 	c.known[s] = c.TermCount
 	c.Terms[c.TermCount] = Term{Op: op, Bool: isBool, Bits: bits, A: a, B: b, C: d}
+	var set u64 = 0
+	if op == TVar { set = u64(1) << u64((c.TermCount*0x9E3779B1)>>26) } else if op != TConst { set = c.vars[a] | c.vars[b] | c.vars[d] }
+	c.vars[c.TermCount] = set
 	c.TermCount++
 	return c.TermCount - 1
 }
@@ -530,6 +534,15 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 				c.oblige(ObParam, id, k, facts, goal, src)
 				facts = c.know(facts, goal, 0)
 			}
+			for k := u32(0); k+1 < n.ArgCount; k++ {
+				if g.TypeOf(g.Param(n.Callee, k)) != highmir.TBytes { continue }
+				size := c.env[g.Args[n.ArgStart+k+1]]
+				in := c.term(TUle, true, size, c.number(u64(g.Types[g.TypeOf(g.Args[n.ArgStart+k])].Len), c.Terms[size].Bits), 0)
+				c.oblige(ObBounds, id, k, facts, in, 0)
+				facts = c.know(facts, in, 0)
+			}
+			// Nothing after the end of the program runs.
+			if g.Funcs[n.Callee].Extern && (g.Funcs[n.Callee].Effects & highmir.EffExit) != 0 { facts = c.know(facts, c.truth(0), 0) }
 			c.point(g, &n, id, facts)
 			v = c.unknown(g, g.TypeOf(n.Dst))
 			res := g.Funcs[n.Callee].Result
@@ -554,6 +567,30 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 	return 1, facts, true
 }
 
+// about returns the facts that share an unknown value with `goal`, directly or through other
+// facts. Fewer facts can only lose a proof. The new list is valid until FactCount goes back.
+func (c *VC) about(facts u32, goal u32) u32 {
+	set := c.vars[goal]
+	for round := u32(0); round < 64; round++ {
+		old := set
+		at := facts
+		for step := usize(0); step < MaxFacts && at != 0; step++ {
+			v := c.vars[c.Facts[at].Term]
+			if (v & set) != 0 { set |= v }
+			at = c.Facts[at].Next
+		}
+		if set == old { break }
+	}
+	var out u32 = 0
+	at := facts
+	for step := usize(0); step < MaxFacts && at != 0; step++ {
+		x := c.Facts[at]
+		if v := c.vars[x.Term]; (v&set) != 0 || v == 0 { out = c.know(out, x.Term, x.Source) }
+		at = x.Next
+	}
+	return out
+}
+
 // leave copies the facts of a closed branch to the code after it as `cond implies fact`.
 // The terms stay valid there, because a term is a value and not a name.
 func (c *VC) leave(inner u32, outer u32, cond u32, facts u32) u32 {
@@ -571,6 +608,7 @@ func (c *VC) leave(inner u32, outer u32, cond u32, facts u32) u32 {
 func (c *VC) Generate(g const *highmir.Graph, f u32) bool {
 	c.TermCount = 1
 	c.Terms[0] = Term{Bits: 8}
+	c.vars[0] = 0
 	c.FactCount = 1
 	c.ObCount = 0
 	c.Full = false
