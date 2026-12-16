@@ -17,6 +17,9 @@
 // facts about its range. References, function values and
 // relations have no terms with a meaning, so nothing can be proven from them.
 //
+// A structure or an array value is the list of the terms of its parts. An element with an
+// unknown index is a choice between all elements, if there are few of them.
+//
 // A loop is cut at its head: the carried values are new unknown values with the facts of
 // their types. Their types must hold at the start and at every `next`.
 package highverify pure
@@ -75,6 +78,8 @@ const (
 	MaxLoops  usize = 512
 	MaxPoints usize = 2048
 	MaxListed usize = 16384
+	MaxLeafTerms usize = 131072
+	maxCases  u32   = 32 // elements of an array value that an unknown index is compared with
 
 	noTerm u32 = 0
 
@@ -159,7 +164,9 @@ type VC struct {
 	ParamFacts u32 // the facts at the start of the body
 
 	loop  u32
-	env   [highmir.MaxValues]u32 // value -> term
+	env   [highmir.MaxValues]u32 // value -> term; with parts: -> first of its terms in parts
+	parts [MaxLeafTerms]u32
+	partN u32
 	place u32
 	fn    u32
 }
@@ -268,7 +275,82 @@ func (c *VC) enter(g const *highmir.Graph, kind u8, node u32, ty u32, t u32, fac
 }
 
 // unknown is a new value of type `ty`, TBool for a truth value.
-func (c *VC) unknown(g const *highmir.Graph, ty u32) u32 { return c.wide(TVar, bitsOf(g, ty, c.lay.Word), isBoolType(g, ty), 0, 0, 0) }
+func (c *VC) unknown(g const *highmir.Graph, ty u32) u32 {
+	if g.IsAggregate(ty) {
+		at := c.room(g.Leaves(ty))
+		for k := u32(0); k < g.Leaves(ty) && !c.Full; k++ { leaf := g.LeafType(ty, k); c.parts[at+k] = c.wide(TVar, bitsOf(g, leaf, c.lay.Word), leaf == highmir.TBool, 0, 0, 0) }
+		return at
+	}
+	return c.wide(TVar, bitsOf(g, ty, c.lay.Word), isBoolType(g, ty), 0, 0, 0)
+}
+
+// room gives places for the terms of a value with parts.
+func (c *VC) room(n u32) u32 {
+	if usize(c.partN)+usize(n) > MaxLeafTerms { c.Full = true; return 0 }
+	c.partN += n
+	return c.partN - n
+}
+
+func (c *VC) copyPart(g const *highmir.Graph, ty u32, at u32, v u32) {
+	if c.Full { return }
+	if !g.IsAggregate(ty) { c.parts[at] = v; return }
+	for k := u32(0); k < g.Leaves(ty); k++ { c.parts[at+k] = c.parts[v+k] }
+}
+
+func (c const *VC) part(g const *highmir.Graph, ty u32, at u32) u32 { if g.IsAggregate(ty) { return at }; return c.parts[at] }
+
+// choose is `cond ? x : y` for a value of any type.
+func (c *VC) choose(g const *highmir.Graph, ty u32, cond u32, x u32, y u32) u32 {
+	if !g.IsAggregate(ty) { return c.term(TIte, isBoolType(g, ty), cond, x, y) }
+	at := c.room(g.Leaves(ty))
+	for k := u32(0); k < g.Leaves(ty) && !c.Full; k++ { c.parts[at+k] = c.term(TIte, g.LeafType(ty, k) == highmir.TBool, cond, c.parts[x+k], c.parts[y+k]) }
+	return at
+}
+
+// whole gives the term or the terms of an operation of aggregate.fc.
+func (c *VC) whole(g const *highmir.Graph, n const *highmir.Node, id u32, facts u32) (u32, u32) {
+	op := n.Op
+	dst := g.TypeOf(n.Dst)
+	if op == highmir.NMake || op == highmir.NZero {
+		at := c.room(g.Leaves(dst))
+		for k := u32(0); k < g.Leaves(dst) && op == highmir.NZero && !c.Full; k++ {
+			leaf := g.LeafType(dst, k)
+			if leaf == highmir.TBool { c.parts[at+k] = c.truth(0) } else { c.parts[at+k] = c.number(0, bitsOf(g, leaf, c.lay.Word)) }
+		}
+		for k := u32(0); k < n.ArgCount; k++ { c.copyPart(g, g.PartType(dst, k), at+g.LeafAt(dst, k), c.env[g.Args[n.ArgStart+k]]) }
+		return at, facts
+	}
+	ty := g.TypeOf(n.A)
+	a := c.env[n.A]
+	if op == highmir.NField { return c.part(g, dst, a+g.LeafAt(ty, n.Imm)), facts }
+	if op == highmir.NWith {
+		at := c.room(g.Leaves(ty))
+		c.copyPart(g, ty, at, a)
+		c.copyPart(g, g.PartType(ty, n.Imm), at+g.LeafAt(ty, n.Imm), c.env[n.B])
+		return at, facts
+	}
+	b := c.env[n.B]
+	bits := c.Terms[b].Bits
+	ln := g.Types[ty].Len
+	elem := g.Types[ty].Elem
+	if u64(ln) <= highmir.Greatest(g.Erase(g.TypeOf(n.B)), c.lay.Word) {
+		inside := c.term(TUlt, true, b, c.number(u64(ln), bits), 0)
+		c.oblige(ObBounds, id, 0, facts, inside, 0)
+		facts = c.know(facts, inside, 0)
+	}
+	if ln == 0 || ln > maxCases { return c.unknown(g, dst), facts }
+	if op == highmir.NElem {
+		v := c.part(g, elem, a)
+		for k := u32(1); k < ln && !c.Full; k++ { v = c.choose(g, elem, c.term(TEq, true, b, c.number(u64(k), bits), 0), c.part(g, elem, a+g.LeafAt(ty, k)), v) }
+		return v, facts
+	}
+	at := c.room(g.Leaves(ty))
+	for k := u32(0); k < ln && !c.Full; k++ {
+		old := a + g.LeafAt(ty, k)
+		c.copyPart(g, elem, at+g.LeafAt(ty, k), c.choose(g, elem, c.term(TEq, true, b, c.number(u64(k), bits), 0), c.env[n.C], c.part(g, elem, old)))
+	}
+	return at, facts
+}
 
 func (c *VC) list(t u32) {
 	if usize(c.ListCount) >= MaxListed { c.Full = true; return }
@@ -489,6 +571,8 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 			v = c.term(TSle, true, a, b, 0)
 		} else if op >= highmir.NBand && op <= highmir.NShr {
 			v = c.bitwise(g, &n, a, b)
+		} else if highmir.IsWhole(op) {
+			v, facts = c.whole(g, &n, id, facts)
 		} else if op == highmir.NConv {
 			v, facts = c.convert(g, &n, id, a, facts)
 		} else if op == highmir.NEq {
@@ -524,7 +608,7 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 				facts = c.leave(inB, outer, c.term(TNot, true, a, 0, 0), facts)
 			} else if hereA { facts = inA } else { facts = inB } // only this branch continues
 			if n.Dst != 0 {
-				if hereA && hereB { v = c.term(TIte, isBoolType(g, g.TypeOf(n.Dst)), a, x, y) } else if hereA { v = x } else { v = y }
+				if hereA && hereB { v = c.choose(g, g.TypeOf(n.Dst), a, x, y) } else if hereA { v = x } else { v = y }
 				facts = c.enter(g, ObYield, id, g.TypeOf(n.Dst), v, facts)
 			}
 		} else if op == highmir.NCall {
@@ -611,6 +695,7 @@ func (c *VC) Generate(g const *highmir.Graph, lay highmir.Layout, f u32) bool {
 	c.lay = lay
 	c.worded = false
 	for v := u32(1); v < g.ValueCount; v++ { if w := g.Erase(g.TypeOf(v)); g.Values[v].Func == f && (w == highmir.TUsize || w == highmir.TIsize) { c.worded = true } }
+	c.partN = 1
 	c.TermCount = 1
 	c.Terms[0] = Term{Bits: 8}
 	c.vars[0] = 0
@@ -632,6 +717,7 @@ func (c *VC) Generate(g const *highmir.Graph, lay highmir.Layout, f u32) bool {
 		base := g.Erase(ty)
 		var number u32 = 0 // only integer and bool parameters can be shown as a counterexample
 		if highmir.IsInt(base) || base == highmir.TBool { number = k + 1 }
+		if g.IsAggregate(ty) { c.env[p] = c.unknown(g, ty); continue }
 		c.env[p] = c.wide(TVar, bitsOf(g, ty, c.lay.Word), isBoolType(g, ty), number, 0, 0)
 		// The caller proves or checks this predicate before the body starts.
 		if g.KindOf(ty) == highmir.TKRefined {

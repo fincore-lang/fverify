@@ -1,0 +1,52 @@
+package words_test with Globals
+
+// Structures and array values in the proofs.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/wholes"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+func decide(t *testing.T, text string, f u32) {
+	if !stored(const []byte(text)) { t.Error(text); return }
+	if !highverify.VerifyOne[store.Memory](&mem, &w, &g, highmir.Words(64), f, Budget, &rep) { t.Error("obligations") }
+}
+
+func TestProofsAboutParts(t *testing.T) {
+	// A fact about a field goes through make, with, if and back.
+	decide(t, "func @f(%0: u8, %1: {u8 | ult(self, 10)}) -> {u8 | ult(self, 20)} {\n  %2: struct(u8, u8) = make (%0, %1)\n  %3: u8 = const 10\n  %4: u8 = add.trap %1, %3\n  %5: struct(u8, u8) = with %2, 0, %4\n  %6: bool = ult %0, %3\n  %7: struct(u8, u8) = if %6 {\n    yield %2\n  } else {\n    yield %5\n  }\n  %8: u8 = field %7, 0\n  ret %8\n}\n", 0)
+	if rep.Total != 2 || rep.Proven != 2 { t.Error("both are proven") }
+	// Without the branch the first field can be anything.
+	decide(t, "func @f(%0: u8, %1: {u8 | ult(self, 10)}) -> {u8 | ult(self, 20)} {\n  %2: struct(u8, u8) = make (%0, %1)\n  %3: u8 = field %2, 0\n  ret %3\n}\n", 0)
+	if rep.Disproved != 1 || rep.Results[0].Args[0] < 20 { t.Error("a counterexample in a field") }
+	// An unknown index: every element is below 4, and the index is in range.
+	decide(t, "func @f(%0: {usize | ult(self, 3)}) -> {u8 | ult(self, 4)} {\n  %1: u8 = const 1\n  %2: u8 = const 2\n  %3: u8 = const 3\n  %4: array(3, u8) = make (%1, %2, %3)\n  %5: array(3, u8) = with_elem %4[%0], %1\n  %6: u8 = elem %5[%0]\n  ret %6\n}\n", 0)
+	if rep.Total != 3 || rep.Proven != 3 { t.Error("elements of an array value") }
+	decide(t, "func @f(%0: {usize | ule(self, 3)}) -> u8 {\n  %1: array(3, u8) = zero\n  %2: u8 = elem %1[%0]\n  ret %2\n}\n", 0)
+	if rep.Disproved != 1 || rep.Results[0].Args[0] != 3 { t.Error("index 3 of 3") }
+	// The contract of a callee says nothing about the parts of its result.
+	decide(t, "func @g() -> struct(u8) {\n  %0: struct(u8) = zero\n  ret %0\n}\n\nfunc @f() -> {u8 | eq(self, 0)} {\n  %0: struct(u8) = call @g()\n  %1: u8 = field %0, 0\n  ret %1\n}\n", 1)
+	if rep.Unknown != 1 { t.Error("the result of a call is unknown") }
+}
+
+// A counter beside a carried structure still bounds the loop, and a complete proof never
+// meets a trap.
+func TestProgramsWithParts(t *testing.T) {
+	for i := u32(0); i < wholes.Count; i++ {
+		p := wholes.Get(i)
+		if !stored(const []byte(p.Text)) { t.Error(p.Name); return }
+		f, _ := g.FindFunc(const []byte("f"))
+		for bits := u32(16); bits <= 64; bits = bits * 2 {
+			lay := highmir.Words(bits)
+			_ = highverify.VerifyGraph[store.Memory](&mem, &w, &g, lay, Budget, &rep)
+			sure := rep.Complete && rep.Proven == rep.Total
+			if !rep.Complete { t.Error(p.Name); t.Error("obligations") }
+			for k := usize(0); k < 4; k++ { if sure && p.Cases[k][2] == wholes.Trap { t.Error(p.Name) } }
+			if !an.Run(&g, lay, f, Budget) { t.Error("analysis"); return }
+			for l := u32(0); l < an.LoopCnt; l++ { if an.Loops[l].Status != highverify.Proven { t.Error(p.Name); t.Error("loop") } }
+		}
+	}
+}
