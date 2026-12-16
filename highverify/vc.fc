@@ -12,7 +12,11 @@
 // result predicate. A value that was read from an array is unknown too. Therefore a
 // counterexample is only a candidate until the interpreter has confirmed it.
 //
-// Terms are bit-exact: u8 has 8 bits and bool has one.
+// Terms are bit-exact: u8 has 8 bits and bool has one. References, function values and
+// relations have no terms with a meaning, so nothing can be proven from them.
+//
+// A loop is cut at its head: the carried values are new unknown values with the facts of
+// their types. Their types must hold at the start and at every `next`.
 package highverify pure
 
 import (
@@ -46,6 +50,16 @@ const (
 	ObYield    u8 = 4 // result of `if`
 	ObOverflow u8 = 5 // add.trap, sub.trap, mul.trap
 	ObBounds   u8 = 6 // array index
+	ObRem      u8 = 7 // divisor of rem is not 0
+	ObMemory   u8 = 8 // nil, bounds or kind of an object; always unknown
+	ObSize     u8 = 9 // size of a buffer fits in 32 bits
+	ObInit     u8 = 10 // first value `Sub` of a loop against its carried type
+	ObNext     u8 = 11 // value `Sub` of `next`
+	ObBreak    u8 = 12 // `break` against the result type of its loop
+
+	MaxLoops  usize = 512
+	MaxPoints usize = 2048
+	MaxListed usize = 16384
 
 	noTerm u32 = 0
 )
@@ -76,6 +90,31 @@ type Obligation struct {
 	Uses  u32 // FuncID+1 of the callee whose parameter predicate is the goal
 }
 
+// LoopRec, BackRec and PointRec keep the facts of a place for loops.fc and memory.fc.
+type LoopRec struct {
+	Node   u32
+	Parent u32 // index of the enclosing loop, 0 = none
+	Facts  u32 // before the loop
+	First  u32 // Listed[First..] has Count first values and then Count carried values
+	Count  u32
+}
+
+type BackRec struct {
+	Loop  u32
+	Node  u32
+	Facts u32
+	First u32 // Listed[First..] has the new carried values
+}
+
+// PointRec is an allocation or a call.
+type PointRec struct {
+	Node  u32
+	Loop  u32
+	Facts u32
+	Term  u32 // number of elements of new_buf
+	First u32 // arguments of a call
+}
+
 type VC struct {
 	Terms     [MaxTerms]Term // 0 is reserved
 	TermCount u32
@@ -85,6 +124,19 @@ type VC struct {
 	ObCount   u32
 	Full      bool // a table is full: the obligations are not complete
 
+	Loops      [MaxLoops]LoopRec // 0 is reserved
+	LoopCount  u32
+	Backs      [MaxLoops]BackRec
+	BackCount  u32
+	Points     [MaxPoints]PointRec
+	PointCount u32
+	Listed     [MaxListed]u32
+	ListCount  u32
+	Distrust   [highmir.MaxFuncs]bool // do not use the result contract of this function
+
+	ParamFacts u32 // the facts at the start of the body
+
+	loop  u32
 	env   [highmir.MaxValues]u32 // value -> term
 	place u32
 	fn    u32
@@ -98,6 +150,7 @@ func (c *VC) term(op u8, isBool bool, a u32, b u32, d u32) u32 {
 }
 
 func (c *VC) know(list u32, t u32, source u32) u32 {
+	if source != 0 && c.Distrust[source-1] { return list }
 	if usize(c.FactCount) >= MaxFacts { c.Full = true; return list }
 	c.Facts[c.FactCount] = Fact{Term: t, Next: list, Source: source}
 	c.FactCount++
@@ -144,9 +197,109 @@ func (c *VC) enter(g const *highmir.Graph, kind u8, node u32, ty u32, t u32, fac
 	return c.know(facts, goal, 0)
 }
 
-// region returns the term of its result and the facts at its end.
-func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u32) decreases(depth) {
-	if depth == 0 { c.Full = true; return 1, facts }
+func (c *VC) unknown(isBool bool) u32 { return c.term(TVar, isBool, 0, 0, 0) }
+
+func (c *VC) list(t u32) {
+	if usize(c.ListCount) >= MaxListed { c.Full = true; return }
+	c.Listed[c.ListCount] = t
+	c.ListCount++
+}
+
+func (c *VC) point(g const *highmir.Graph, n const *highmir.Node, id u32, facts u32) {
+	if usize(c.PointCount) >= MaxPoints { c.Full = true; return }
+	c.Points[c.PointCount] = PointRec{Node: id, Loop: c.loop, Facts: facts, Term: c.env[n.A], First: c.ListCount}
+	c.PointCount++
+	if n.Op == highmir.NCall || n.Op == highmir.NCallInd {
+		for k := u32(0); k < n.ArgCount; k++ { c.list(c.env[g.Args[n.ArgStart+k]]) }
+	}
+}
+
+// mayRefuse reports whether an indirect call through `fnTy` can reach a refined parameter.
+func mayRefuse(g const *highmir.Graph, fnTy u32) bool {
+	t := g.Types[fnTy]
+	for f := u32(0); f < g.FuncCount; f++ {
+		if g.Funcs[f].ParamCount != t.Len { continue }
+		same := true
+		refined := false
+		for k := u32(0); k < t.Len; k++ {
+			ty := g.TypeOf(g.Param(f, k))
+			if g.Erase(ty) != g.Args[t.Pred+k] { same = false }
+			if g.KindOf(ty) == highmir.TKRefined { refined = true }
+		}
+		if same && refined { return true }
+	}
+	return false
+}
+
+// loopNode cuts a loop and returns the term of its result.
+func (c *VC) loopNode(g const *highmir.Graph, id u32, facts u32, depth u32) (u32, u32) decreases(depth) {
+	if depth == 0 || usize(c.LoopCount) >= MaxLoops { c.Full = true; return 1, facts }
+	n := g.Nodes[id]
+	me := c.LoopCount
+	c.LoopCount++
+	first := c.ListCount
+	for k := u32(0); k < n.ArgCount; k++ {
+		t := c.env[g.Args[n.ArgStart+k]]
+		c.list(t)
+		v := g.Args[n.ArgStart+n.ArgCount+k]
+		c.env[v] = t
+		if g.KindOf(g.TypeOf(v)) == highmir.TKRefined {
+			goal := c.pred(g, g.Types[g.TypeOf(v)].Pred, t, 0, 0, highmir.MaxDepth)
+			c.oblige(ObInit, id, k, facts, goal, 0)
+			facts = c.know(facts, goal, 0)
+		}
+	}
+	c.Loops[me] = LoopRec{Node: id, Parent: c.loop, Facts: facts, First: first, Count: n.ArgCount}
+	inner := facts
+	for k := u32(0); k < n.ArgCount; k++ {
+		v := g.Args[n.ArgStart+n.ArgCount+k]
+		t := c.unknown(isBoolType(g, g.TypeOf(v)))
+		c.list(t)
+		c.env[v] = t
+		if g.KindOf(g.TypeOf(v)) == highmir.TKRefined { inner = c.know(inner, c.pred(g, g.Types[g.TypeOf(v)].Pred, t, 0, 0, highmir.MaxDepth), 0) }
+	}
+	outer := c.loop
+	c.loop = me
+	_, _, _ = c.region(g, n.Then, inner, depth-1)
+	c.loop = outer
+	if n.Dst == 0 { return 0, facts }
+	v := c.unknown(isBoolType(g, g.TypeOf(n.Dst)))
+	ty := g.TypeOf(n.Dst)
+	// Every `break` checked the type.
+	if g.KindOf(ty) == highmir.TKRefined { facts = c.know(facts, c.pred(g, g.Types[ty].Pred, v, 0, 0, highmir.MaxDepth), 0) }
+	return v, facts
+}
+
+func (c *VC) nextNode(g const *highmir.Graph, n const *highmir.Node, id u32, facts u32) {
+	if usize(c.BackCount) >= MaxLoops || n.ArgCount > 64 { c.Full = true; return }
+	l := c.Loops[c.loop]
+	at := g.Nodes[l.Node].ArgStart + l.Count
+	var old [64]u32
+	first := c.ListCount
+	for k := u32(0); k < n.ArgCount; k++ { c.list(c.env[g.Args[n.ArgStart+k]]) }
+	if c.Full { return }
+	// The predicates speak about the new values.
+	for k := u32(0); k < n.ArgCount; k++ {
+		v := g.Args[at+k]
+		old[k] = c.env[v]
+		c.env[v] = c.Listed[first+k]
+	}
+	for k := u32(0); k < n.ArgCount; k++ {
+		ty := g.TypeOf(g.Args[at+k])
+		if g.KindOf(ty) != highmir.TKRefined { continue }
+		goal := c.pred(g, g.Types[ty].Pred, c.Listed[first+k], 0, 0, highmir.MaxDepth)
+		c.oblige(ObNext, id, k, facts, goal, 0)
+		facts = c.know(facts, goal, 0)
+	}
+	for k := u32(0); k < n.ArgCount; k++ { c.env[g.Args[at+k]] = old[k] }
+	c.Backs[c.BackCount] = BackRec{Loop: c.loop, Node: id, Facts: facts, First: first}
+	c.BackCount++
+}
+
+// region returns the term of its result, the facts at its end, and whether control reaches
+// the code after it.
+func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u32, bool) decreases(depth) {
+	if depth == 0 { c.Full = true; return 1, facts, true }
 	id := g.Regions[r].First
 	for at := u32(0); at < g.NodeCount && id != 0; at++ {
 		n := g.Nodes[id]
@@ -155,11 +308,52 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 		a := c.env[n.A]
 		b := c.env[n.B]
 		var v u32 = 0
-		if op == highmir.NYield || op == highmir.NRet {
-			if op == highmir.NRet { facts = c.enter(g, ObResult, id, g.Funcs[c.fn].Result, a, facts) }
-			return a, facts
+		if op == highmir.NYield { return a, facts, true }
+		if op == highmir.NRet {
+			facts = c.enter(g, ObResult, id, g.Funcs[c.fn].Result, a, facts)
+			return a, facts, false
+		} else if op == highmir.NBreak {
+			d := g.Nodes[c.Loops[c.loop].Node].Dst
+			if d != 0 { facts = c.enter(g, ObBreak, id, g.TypeOf(d), a, facts) }
+			return a, facts, false
+		} else if op == highmir.NNext {
+			c.nextNode(g, &n, id, facts)
+			return 0, facts, false
 		} else if op == highmir.NConst {
 			v = c.term(TConst, isBoolType(g, g.TypeOf(n.Dst)), n.Imm, 0, 0)
+		} else if op == highmir.NLoop {
+			v, facts = c.loopNode(g, id, facts, depth-1)
+		} else if (op == highmir.NEq || op == highmir.NNe) && g.Erase(g.TypeOf(n.A)) == highmir.TRef {
+			v = c.unknown(true)
+		} else if op == highmir.NRem {
+			ok := c.term(TNot, true, c.term(TEq, true, b, c.term(TConst, false, 0, 0, 0), 0), 0, 0)
+			c.oblige(ObRem, id, 0, facts, ok, 0)
+			facts = c.know(facts, ok, 0)
+			// a == q * b + v without overflow, and v < b: this defines q and v.
+			q := c.unknown(false)
+			v = c.unknown(false)
+			qb := c.term(TMul, false, q, b, 0)
+			facts = c.know(facts, c.term(TMulFit, true, q, b, 0), 0)
+			facts = c.know(facts, c.term(TAddFit, true, qb, v, 0), 0)
+			facts = c.know(facts, c.term(TEq, true, c.term(TAdd, false, qb, v, 0), a, 0), 0)
+			facts = c.know(facts, c.term(TUlt, true, v, b, 0), 0)
+		} else if op == highmir.NNewBuf || op == highmir.NNewObj {
+			if op == highmir.NNewBuf && n.Imm > 0 && 0xFFFFFFFF/n.Imm < 255 {
+				ok := c.term(TUle, true, a, c.term(TConst, false, 0xFFFFFFFF/n.Imm, 0, 0), 0)
+				c.oblige(ObSize, id, 0, facts, ok, 0)
+				facts = c.know(facts, ok, 0)
+			}
+			c.point(g, &n, id, facts)
+			v = c.unknown(false)
+		} else if op == highmir.NSlice || op == highmir.NLoad || op == highmir.NStore {
+			c.oblige(ObMemory, id, 0, facts, c.unknown(true), 0)
+			if n.Dst != 0 { v = c.unknown(false) }
+		} else if op == highmir.NNil || op == highmir.NGlobalLoad || op == highmir.NFuncRef || op == highmir.NDatalog {
+			v = c.unknown(false)
+		} else if op == highmir.NCallInd {
+			if mayRefuse(g, g.TypeOf(n.A)) { c.oblige(ObParam, id, 0, facts, c.unknown(true), 0) }
+			c.point(g, &n, id, facts)
+			v = c.unknown(isBoolType(g, g.TypeOf(n.Dst)))
 		} else if op == highmir.NUlt {
 			v = c.term(TUlt, true, a, b, 0)
 		} else if op == highmir.NUle {
@@ -186,13 +380,16 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 			facts = c.enter(g, ObRefine, id, g.TypeOf(n.Dst), a, facts)
 			v = a
 		} else if op == highmir.NIf {
-			x, inA := c.region(g, n.Then, c.know(facts, a, 0), depth-1)
-			y, inB := c.region(g, n.Else, c.know(facts, c.term(TNot, true, a, 0, 0), 0), depth-1)
+			x, inA, hereA := c.region(g, n.Then, c.know(facts, a, 0), depth-1)
+			y, inB, hereB := c.region(g, n.Else, c.know(facts, c.term(TNot, true, a, 0, 0), 0), depth-1)
+			if !hereA && !hereB { return 0, facts, false }
 			outer := facts
-			facts = c.leave(inA, outer, a, facts)
-			facts = c.leave(inB, outer, c.term(TNot, true, a, 0, 0), facts)
+			if hereA && hereB {
+				facts = c.leave(inA, outer, a, facts)
+				facts = c.leave(inB, outer, c.term(TNot, true, a, 0, 0), facts)
+			} else if hereA { facts = inA } else { facts = inB } // only this branch continues
 			if n.Dst != 0 {
-				v = c.term(TIte, isBoolType(g, g.TypeOf(n.Dst)), a, x, y)
+				if hereA && hereB { v = c.term(TIte, isBoolType(g, g.TypeOf(n.Dst)), a, x, y) } else if hereA { v = x } else { v = y }
 				facts = c.enter(g, ObYield, id, g.TypeOf(n.Dst), v, facts)
 			}
 		} else if op == highmir.NCall {
@@ -204,6 +401,7 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 				c.oblige(ObParam, id, k, facts, goal, src)
 				facts = c.know(facts, goal, 0)
 			}
+			c.point(g, &n, id, facts)
 			v = c.term(TVar, isBoolType(g, g.TypeOf(n.Dst)), 0, 0, 0)
 			res := g.Funcs[n.Callee].Result
 			if g.KindOf(res) == highmir.TKRefined {
@@ -211,7 +409,9 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 			}
 		} else if op == highmir.NRead || op == highmir.NWrite {
 			ln := g.Types[g.TypeOf(n.A)].Len
-			if ln <= 255 {
+			if g.KindOf(g.TypeOf(n.A)) == highmir.TKRef {
+				c.oblige(ObMemory, id, 0, facts, c.unknown(true), 0)
+			} else if ln <= 255 {
 				in := c.term(TUlt, true, b, c.term(TConst, false, ln, 0, 0), 0)
 				c.oblige(ObBounds, id, 0, facts, in, 0)
 				facts = c.know(facts, in, 0)
@@ -222,7 +422,7 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 		id = n.Next
 	}
 	c.Full = true // a validated region has an end
-	return 1, facts
+	return 1, facts, true
 }
 
 // leave copies the facts of a closed branch to the code after it as `cond implies fact`.
@@ -247,17 +447,26 @@ func (c *VC) Generate(g const *highmir.Graph, f u32) bool {
 	c.place = 0
 	c.fn = f
 	c.env[0] = 0
+	c.LoopCount = 1
+	c.BackCount = 0
+	c.PointCount = 0
+	c.ListCount = 0
+	c.loop = 0
 	var facts u32 = 0
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
 		p := g.Param(f, k)
 		ty := g.TypeOf(p)
-		c.env[p] = c.term(TVar, isBoolType(g, ty), k+1, 0, 0)
+		base := g.Erase(ty)
+		var number u32 = 0 // only u8 and bool parameters can be shown as a counterexample
+		if base == highmir.TU8 || base == highmir.TBool { number = k + 1 }
+		c.env[p] = c.term(TVar, isBoolType(g, ty), number, 0, 0)
 		// The caller proves or checks this predicate before the body starts.
 		if g.KindOf(ty) == highmir.TKRefined {
 			facts = c.know(facts, c.pred(g, g.Types[ty].Pred, c.env[p], 0, 0, highmir.MaxDepth), 0)
 		}
 	}
-	_, _ = c.region(g, g.Funcs[f].Body, facts, highmir.MaxDepth)
+	c.ParamFacts = facts
+	_, _, _ = c.region(g, g.Funcs[f].Body, facts, highmir.MaxDepth)
 	return !c.Full
 }
 
@@ -268,9 +477,15 @@ func KindName(kind u8) string {
 	if kind == ObYield { return "if result" }
 	if kind == ObOverflow { return "overflow" }
 	if kind == ObBounds { return "array index" }
+	if kind == ObRem { return "remainder by 0" }
+	if kind == ObMemory { return "use of an object" }
+	if kind == ObSize { return "buffer size" }
+	if kind == ObInit { return "first value of a loop" }
+	if kind == ObNext { return "value of next" }
+	if kind == ObBreak { return "result of break" }
 	return "unknown"
 }
 
 // IsRefinement separates the obligations of refined types from operations that may trap by
 // their definition. The strict profile requires only the first group.
-func IsRefinement(kind u8) bool { return kind <= ObYield }
+func IsRefinement(kind u8) bool { return kind <= ObYield || kind >= ObInit }

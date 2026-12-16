@@ -1,0 +1,207 @@
+package highverify_test with Globals
+
+// Stages A4.2 and A4.4.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var an highverify.Analysis
+var src [4096]byte
+
+// analyse runs all analyses for executions that start at function `root`.
+func analyse(t *testing.T, code string, root string, budget u32) u32 {
+	if !highmir.Parse(const []byte(code), &g, &p) { t.Error(string(p.Message())); t.Error(code); return 0 }
+	if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); t.Error(code); return 0 }
+	f, ok := g.FindFunc(const []byte(root))
+	if !ok || !an.Run(&g, f, budget) { t.Error("run") }
+	return f
+}
+
+// counting returns `for i = first; i op n; i = i step` as a function of n. It returns i.
+func counting(param string, first string, cmp string, step string, by string) string {
+	var n usize = 0
+	parts := [11]string{"func @count(%0: ", param, ") -> u8 {\n  %1: u8 = const ", first, "\n  %2: u8 = const ", by, "\n  %3: u8 = loop (%4: u8 = %1) {\n    %5: bool = ", cmp, " %4, %0\n    if %5 {\n      %6: u8 = ", step, " %4, %2\n      next %6\n    } else {\n      break %4\n    }\n  }\n  ret %3\n}\n"}
+	for i := usize(0); i < 11; i++ {
+		b := const []byte(parts[i])
+		for k := usize(0); k < len(b); k++ { src[n] = b[k]; n++ }
+	}
+	return string(src[:n])
+}
+
+func bounded(t *testing.T, backs u32, up bool, step u32) {
+	x := an.Loops[0]
+	if an.LoopCnt != 1 || x.Status != highverify.Proven || x.Backs != backs || x.Up != up || x.Step != step { t.Error("wrong bound") }
+}
+
+// The mandatory pair of A4.2: with n = 255 the condition i <= n never becomes false.
+func TestStrictAndLooseConditionAtTheLastNumber(t *testing.T) {
+	_ = analyse(t, counting("u8", "0", "ult", "add.wrap", "1"), "count", Budget)
+	bounded(t, 255, true, 1)
+	if an.Funcs[0].Status != highverify.Proven { t.Error("i < n ends for every n") }
+
+	f := analyse(t, counting("u8", "0", "ule", "add.wrap", "1"), "count", Budget)
+	x := an.Loops[0]
+	if x.Status != highverify.Disproved || x.ArgN != 1 || x.Args[0] != 255 { t.Error("i <= n does not end for n = 255") }
+	if an.Funcs[0].Status != highverify.Disproved || an.Funcs[0].Node != x.Node { t.Error("the function does not end either") }
+	args := [1]u64{u64(x.Args[0])}
+	if it.Run(&g, f, args[:], 100000).Status != highmir.RunEndless { t.Error("the interpreter must confirm it") }
+
+	_ = analyse(t, counting("{u8 | ult(self, 255)}", "0", "ule", "add.wrap", "1"), "count", Budget)
+	bounded(t, 255, true, 1)
+	// With a checked addition the program stops with a trap instead.
+	_ = analyse(t, counting("u8", "0", "ule", "add.trap", "1"), "count", Budget)
+	bounded(t, 255, true, 1)
+}
+
+func TestBoundsAreExact(t *testing.T) {
+	_ = analyse(t, counting("{u8 | ule(self, 100)}", "0", "ult", "add.wrap", "1"), "count", Budget)
+	bounded(t, 100, true, 1)
+	_ = analyse(t, counting("{u8 | ule(self, 100)}", "0", "ult", "add.wrap", "3"), "count", Budget)
+	bounded(t, 34, true, 3)
+	_ = analyse(t, counting("{u8 | ule(self, 100)}", "40", "ule", "add.wrap", "1"), "count", Budget)
+	bounded(t, 61, true, 1)
+	// No repetition at all.
+	_ = analyse(t, counting("{u8 | eq(self, 0)}", "0", "ult", "add.wrap", "1"), "count", Budget)
+	if an.Loops[0].Status != highverify.Proven || an.Loops[0].Backs != 0 { t.Error("0 iterations") }
+	_ = analyse(t, counting("{u8 | ule(self, 7)}", "9", "ult", "add.wrap", "1"), "count", Budget)
+	if an.Loops[0].Status != highverify.Proven || an.Loops[0].Backs != 0 { t.Error("0 iterations from a higher start") }
+	// Down, until i == n.
+	_ = analyse(t, counting("{u8 | eq(self, 0)}", "200", "ne", "sub.wrap", "1"), "count", Budget)
+	bounded(t, 200, false, 1)
+	// A step of 2 jumps over the only end.
+	_ = analyse(t, counting("{u8 | eq(self, 0)}", "201", "ne", "sub.wrap", "2"), "count", Budget)
+	if an.Loops[0].Status != highverify.Disproved { t.Error("201, 199, ... 1, 255, ... never 0") }
+}
+
+// Exhaustive comparison: no execution repeats more often than the bound, and the bound is
+// reached for some argument.
+func TestBoundsAgainstAllExecutions(t *testing.T) {
+	limit := [5]string{"{u8 | ule(self, 0)}", "{u8 | ule(self, 1)}", "{u8 | ule(self, 17)}", "{u8 | ule(self, 254)}", "u8"}
+	top := [5]u64{0, 1, 17, 254, 255}
+	cmps := [2]string{"ult", "ule"}
+	for i := usize(0); i < 5; i++ {
+		for c := usize(0); c < 2; c++ {
+			_ = analyse(t, counting(limit[i], "0", cmps[c], "add.wrap", "1"), "count", Budget)
+			var worst u64 = 0
+			endless := false
+			for n := u64(0); n <= top[i]; n++ {
+				args := [1]u64{n}
+				r := it.Run(&g, 0, args[:], 100000)
+				if r.Status == highmir.RunEndless { endless = true } else if r.Value > worst { worst = r.Value }
+			}
+			x := an.Loops[0]
+			if endless != (x.Status == highverify.Disproved) || (!endless && (x.Status != highverify.Proven || u64(x.Backs) != worst)) { t.Error("bound differs from the executions") }
+		}
+	}
+}
+
+func TestEarlyExitAndNestedLoops(t *testing.T) {
+	// The second exit needs no bound of its own, and `ret` leaves both loops.
+	_ = analyse(t, "func @f(%0: u8, %1: {u8 | ule(self, 12)}) -> u8 {\n  %2: u8 = const 0\n  %3: u8 = const 1\n  loop (%4: u8 = %2) {\n    %5: bool = ule %1, %4\n    if %5 {\n      break\n    } else {\n      yield\n    }\n" +
+		"    %6: u8 = loop (%7: u8 = %4) {\n      %8: bool = eq %7, %0\n      if %8 {\n        ret %7\n      } else {\n        yield\n      }\n      %9: bool = eq %7, %2\n      if %9 {\n        break %7\n      } else {\n        %10: u8 = sub.wrap %7, %3\n        next %10\n      }\n    }\n" +
+		"    %11: u8 = add.wrap %4, %3\n    next %11\n  }\n  ret %2\n}\n", "f", Budget)
+	if an.LoopCnt != 2 || an.Loops[0].Status != highverify.Proven || an.Loops[0].Backs != 12 || an.Loops[1].Status != highverify.Proven || an.Loops[1].Backs != 11 || an.Loops[1].Up { t.Error("nested loops") }
+	// Two measures: i goes up in both cases, j only in one.
+	_ = analyse(t, "func @f(%0: bool) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 2\n  %3: u8 = const 90\n  %4: u8 = loop (%5: u8 = %1, %6: u8 = %1) {\n    %7: bool = ule %3, %5\n    if %7 {\n      break %6\n    } else {\n      yield\n    }\n    if %0 {\n      %8: u8 = add.wrap %5, %2\n      next %8, %6\n    } else {\n      %9: u8 = add.wrap %5, %3\n      next %9, %9\n    }\n  }\n  ret %4\n}\n", "f", Budget)
+	bounded(t, 45, true, 2)
+}
+
+func TestLoopUnknownHasAReason(t *testing.T) {
+	// i goes up and down: there is no measure, but the program ends.
+	_ = analyse(t, "func @f() -> u8 {\n  %0: u8 = const 0\n  %1: u8 = const 1\n  %2: u8 = const 7\n  loop (%3: u8 = %0) {\n    %4: bool = eq %3, %2\n    if %4 {\n      break\n    } else {\n      yield\n    }\n    %5: bool = eq %3, %0\n    if %5 {\n      %6: u8 = const 9\n      next %6\n    } else {\n      %7: u8 = sub.wrap %3, %1\n      next %7\n    }\n  }\n  ret %0\n}\n", "f", Budget)
+	if an.Loops[0].Status != highverify.Unknown || an.Loops[0].Why != highverify.WhyMeasure || an.Funcs[0].Status != highverify.Unknown { t.Error("no measure") }
+	// The step is x * y - y * x + 1, which is 1. The proof needs more conflicts than the budget.
+	hard := "func @f(%0: u8, %1: u8, %2: u8) -> u8 {\n  %3: u8 = const 0\n  %4: u8 = const 1\n  %5: u8 = mul.wrap %0, %1\n  %6: u8 = mul.wrap %1, %0\n  %7: u8 = sub.wrap %5, %6\n  %8: u8 = add.wrap %7, %4\n  %9: u8 = loop (%10: u8 = %3) {\n    %11: bool = ult %10, %2\n    if %11 {\n      %12: u8 = add.wrap %10, %8\n      next %12\n    } else {\n      break %10\n    }\n  }\n  ret %9\n}\n"
+	_ = analyse(t, hard, "f", 20)
+	if an.Loops[0].Status != highverify.Unknown || an.Loops[0].Why != highverify.WhyBudget { t.Error("an exhausted budget gives Unknown") }
+}
+
+func ends(t *testing.T, f u32, status u8, why u8, what string) {
+	x := an.Funcs[f]
+	if x.Status != status || x.Why != why { t.Error(what); t.Error(highverify.WhyText(x.Why)) }
+}
+
+const countdown = "func @countdown(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: bool = eq %0, %1\n  if %2 {\n    ret %0\n  } else {\n    yield\n  }\n  %3: u8 = const 1\n  %4: u8 = sub.trap %0, %3\n  %5: u8 = call @countdown(%4)\n  ret %5\n}\n"
+const gcdCalls = "func @gcd(%0: u8, %1: u8) -> u8 {\n  %2: u8 = const 0\n  %3: bool = eq %1, %2\n  if %3 {\n    ret %0\n  } else {\n    yield\n  }\n  %4: u8 = rem %0, %1\n  %5: u8 = call @gcd(%1, %4)\n  ret %5\n}\n"
+
+func swap(text string, from string, to string) string {
+	a := const []byte(text)
+	b := const []byte(from)
+	c := const []byte(to)
+	var n usize = 0
+	done := false
+	var i usize = 0
+	for step := usize(0); step < 4096 && i < len(a); step++ {
+		same := !done && i+len(b) <= len(a)
+		for k := usize(0); k < len(b) && same; k++ { same = a[i+k] == b[k] }
+		if same {
+			for k := usize(0); k < len(c); k++ { src[n] = c[k]; n++ }
+			i += len(b)
+			done = true
+		} else { src[n] = a[i]; n++; i++ }
+	}
+	return string(src[:n])
+}
+
+func TestRecursionWithStrictDecrease(t *testing.T) {
+	f := analyse(t, countdown, "countdown", Budget)
+	ends(t, f, highverify.Proven, 0, "countdown")
+	if !an.Funcs[f].Recursive || an.Funcs[f].Param != 0 || an.Funcs[f].Depth != 256 { t.Error("measure of countdown") }
+	f = analyse(t, swap(countdown, "%0: u8", "%0: {u8 | ule(self, 9)}"), "countdown", Budget)
+	if an.Funcs[f].Status != highverify.Proven || an.Funcs[f].Depth != 10 { t.Error("depth from the contract") }
+	f = analyse(t, gcdCalls, "gcd", Budget)
+	ends(t, f, highverify.Proven, 0, "gcd")
+	if an.Funcs[f].Param != 1 || an.Funcs[f].Depth != 256 { t.Error("the second parameter is the measure of gcd") }
+}
+
+// The mandatory negative test of A4.4: the same argument is not a decrease.
+func TestRecursionWithoutDecrease(t *testing.T) {
+	f := analyse(t, swap(countdown, "call @countdown(%4)", "call @countdown(%0)"), "countdown", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyMeasure, "the same argument")
+	if g.Nodes[an.Funcs[f].Node].Op != highmir.NCall { t.Error("the report must name the call") }
+	// n - 1 without the test for 0 wraps to 255.
+	f = analyse(t, "func @down(%0: u8) -> u8 {\n  %1: u8 = const 1\n  %2: u8 = sub.wrap %0, %1\n  %3: u8 = call @down(%2)\n  ret %3\n}\n", "down", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyMeasure, "wrap below 0")
+	// Only one of two branches decreases.
+	f = analyse(t, "func @two(%0: u8, %1: bool) -> u8 {\n  %2: u8 = const 0\n  %3: bool = eq %0, %2\n  if %3 {\n    ret %0\n  } else {\n    yield\n  }\n  %4: u8 = const 1\n  if %1 {\n    %5: u8 = sub.wrap %0, %4\n    %6: u8 = call @two(%5, %1)\n    ret %6\n  } else {\n    %7: bool = const true\n    %8: u8 = call @two(%0, %7)\n    ret %8\n  }\n}\n", "two", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyMeasure, "one branch with the same argument")
+}
+
+const evenOdd = "func @even(%0: u8) -> bool {\n  %1: u8 = const 0\n  %2: bool = eq %0, %1\n  if %2 {\n    %3: bool = const true\n    ret %3\n  } else {\n    yield\n  }\n  %4: u8 = const 1\n  %5: u8 = sub.trap %0, %4\n  %6: bool = call @odd(%5)\n  ret %6\n}\n" +
+	"func @odd(%0: u8) -> bool {\n  %1: u8 = const 0\n  %2: bool = eq %0, %1\n  if %2 {\n    %3: bool = const false\n    ret %3\n  } else {\n    yield\n  }\n  %4: fn(u8) -> bool = func_ref @even\n  %5: u8 = const 1\n  %6: u8 = sub.trap %0, %5\n  %7: bool = call_indirect %4(%6)\n  ret %7\n}\n"
+
+func TestRecursiveGroupThroughIndirectCall(t *testing.T) {
+	f := analyse(t, evenOdd, "even", Budget)
+	ends(t, f, highverify.Proven, 0, "even and odd")
+	if !an.Funcs[1].Recursive || an.Funcs[0].Depth != 256 { t.Error("group") }
+	f = analyse(t, swap(evenOdd, "call_indirect %4(%6)", "call_indirect %4(%0)"), "even", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyMeasure, "every call of the group must decrease")
+}
+
+// The decrease is known only from the contract of the callee.
+func TestTerminationUsesProvenContracts(t *testing.T) {
+	caller := "func @f(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: bool = eq %0, %1\n  if %2 {\n    ret %0\n  } else {\n    yield\n  }\n  %3: u8 = call @smaller(%0)\n  %4: u8 = call @f(%3)\n  ret %4\n}\n"
+	good := "func @smaller(%0: {u8 | ne(self, 0)}) -> {u8 | ult(self, %0)} {\n  %1: u8 = const 1\n  %2: u8 = sub.wrap %0, %1\n  ret %2\n}\n"
+	var b [2048]byte
+	n := join(b[:], good, caller)
+	f := analyse(t, string(b[:n]), "f", Budget)
+	ends(t, f, highverify.Proven, 0, "the contract gives the decrease")
+	f = analyse(t, swap(string(b[:n]), "{u8 | ult(self, %0)}", "u8"), "f", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyMeasure, "no contract")
+	f = analyse(t, swap(string(b[:n]), "{u8 | ult(self, %0)}", "{u8 | ule(self, %0)}"), "f", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyMeasure, "a weaker contract")
+	f = analyse(t, swap(string(b[:n]), "sub.wrap", "add.wrap"), "f", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyMeasure, "a contract that the body does not keep")
+}
+
+func TestTerminationNeedsAllCallees(t *testing.T) {
+	var b [4096]byte
+	n := join(b[:], "func @spin(%0: u8) -> u8 {\n  loop () {\n    next\n  }\n  ret %0\n}\n", "func @f(%0: u8) -> u8 {\n  %1: u8 = call @spin(%0)\n  ret %1\n}\n")
+	f := analyse(t, string(b[:n]), "f", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyCallee, "the callee is endless")
+	f = analyse(t, pingBody, "ping", Budget)
+	ends(t, f, highverify.Unknown, highverify.WhyOutside, "an unknown function can run")
+}

@@ -1,0 +1,125 @@
+package highverify_test with Globals
+
+// Random programs with objects, loops, branches and calls. Every bound must hold in every
+// execution; a small random program finds mistakes in lifetimes that chosen examples miss.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var seed u32 = 1
+var refs [256]u32 // visible references
+var refN u32 = 0
+var zero u32 = 0
+var quiet bool = false // only buffers: nothing is stored, so lifetimes decide the bound
+var pr highmir.Printer
+
+func roll(n u32) u32 {
+	seed = seed*1103515245 + 12345
+	if n == 0 { return 0 }
+	return ((seed >> 16) & 32767) % n
+}
+
+func some() u32 { return refs[refN-1-roll(1+roll(refN))] } // newer ones more often
+
+func have(v u32) { if refN < 256 { refs[refN] = v; refN++ } }
+
+func statements(r u32, f u32, arg u32, n u32, loops u32, depth u32) decreases(depth) {
+	if depth == 0 { return }
+	for k := u32(0); k < n; k++ {
+		op := roll(13)
+		if quiet && op < 8 {
+			if op < 3 { have(g.NewBuf(r, arg, 1+roll(9))) } else { have(g.Slice(r, some(), zero)) }
+		} else if op < 2 { have(g.NewBuf(r, arg, 1+roll(9))) } else if op == 2 || op == 3 { have(g.NewObj(r, 1+roll(2))) } else if op == 4 {
+			b := g.NewBuf(r, arg, 3)
+			have(b)
+			if roll(2) == 0 { have(g.Slice(r, b, zero)) }
+		} else if op == 5 { have(g.Load(r, some(), 0)) } else if op == 6 { g.Store(r, some(), 0, some()) } else if op == 7 {
+			if roll(3) == 0 { g.GlobalStore(r, roll(2), some()) } else { have(g.GlobalLoad(r, roll(2))) }
+		} else if op == 8 || op == 9 {
+			if f == 0 { continue }
+			args := [2]u32{arg, some()}
+			have(g.Call(r, roll(f), args[:]))
+		} else if op == 10 {
+			node := g.If(r, g.Compare(r, highmir.NUlt, arg, g.ConstU8(r, 1+roll(4))), highmir.TRef)
+			top := refN
+			statements(g.Then(node), f, arg, 1+roll(3), loops, depth-1)
+			if roll(5) == 0 { g.Ret(g.Then(node), some()) } else { g.Yield(g.Then(node), some()) }
+			refN = top
+			statements(g.Else(node), f, arg, roll(3), loops, depth-1)
+			g.Yield(g.Else(node), some())
+			refN = top
+			have(g.Result(node))
+		} else if loops > 0 {
+			inits := [3]u32{zero, some(), some()}
+			tys := [3]u32{highmir.TU8, highmir.TRef, highmir.TRef}
+			node := g.Loop(r, inits[:], tys[:], highmir.TRef)
+			body := g.Then(node)
+			top := refN
+			have(g.Carried(node, 1))
+			have(g.Carried(node, 2))
+			if roll(2) == 0 { statements(body, f, arg, 1, 0, depth-1) }
+			test := g.If(body, g.Compare(body, highmir.NUlt, g.Carried(node, 0), g.ConstU8(body, 1+roll(4))), highmir.TNone)
+			g.Yield(g.Then(test), 0)
+			g.Break(g.Else(test), some())
+			statements(body, f, arg, 1+roll(4), loops-1, depth-1)
+			next := [3]u32{g.Arith(body, highmir.NAdd, highmir.ModeWrap, g.Carried(node, 0), g.ConstU8(body, 1)), some(), some()}
+			g.Next(body, next[:])
+			refN = top
+			have(g.Result(node))
+		}
+	}
+}
+
+func program() {
+	g.Reset()
+	names := [3]string{"a", "b", "c"}
+	for f := u32(0); f < 3; f++ {
+		_ = g.NewFunc(const []byte(names[f]))
+		arg := g.AddParam(f, highmir.TU8)
+		ref := g.AddParam(f, highmir.TRef)
+		g.SetResult(f, highmir.TRef)
+		refN = 0
+		if !quiet { have(ref) }
+		zero = g.ConstU8(g.Body(f), 0)
+		if quiet { have(g.NewBuf(g.Body(f), arg, 2)) } else { have(g.NewObj(g.Body(f), 1)) }
+		statements(g.Body(f), f, arg, 2+roll(6), 2, 5)
+		g.Ret(g.Body(f), some())
+	}
+}
+
+func TestRandomProgramsStayWithinTheirBounds(t *testing.T) {
+	var runs u32 = 0
+	var tight u32 = 0
+	var ok u32 = 0
+	for round := u32(0); round < 600; round++ {
+		seed = round*7919 + 1
+		quiet = round%2 == 0
+		program()
+		if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); return }
+		if !an.Run(&g, 2, 2000) { t.Error("run"); return }
+		m := an.Funcs[2].Mem
+		if m.Status != highverify.Proven { t.Error(highverify.WhyText(m.Why)); continue }
+		for l := u32(0); l < an.LoopCnt; l++ { if an.Loops[l].Status != highverify.Proven || an.Loops[l].Backs > 4 { t.Error("loop bound") } }
+		var worst u64 = 0
+		for a := u64(0); a < 6; a++ {
+			args := [2]u64{a * 51, 0}
+			r := it.Run(&g, 2, args[:], 200000)
+			if r.Status != highmir.RunOk && r.Status != highmir.RunTrap { continue }
+			runs++
+			if r.Status == highmir.RunOk { ok++ }
+			u := it.Usage(r.Status == highmir.RunOk)
+			if u.Peak > worst { worst = u.Peak }
+			if u.Peak > m.Peak[B] || u64(u.PeakCount) > m.Peak[S] || u.Requested > m.Requested[B] || u64(u.Objects) > m.Requested[S] || (r.Status == highmir.RunOk && u.Retained > m.Retained[B]) {
+				n, _ := highmir.Print(&g, &pr, text[:])
+				t.Error("an execution needs more than the bound")
+				t.Error(string(text[:n]))
+				return
+			}
+		}
+		if worst == m.Peak[B] { tight++ }
+	}
+	if runs < 3000 || ok < 2000 || tight < 100 { t.Error("the programs are too simple, or the bounds are too weak") }
+}

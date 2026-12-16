@@ -1,0 +1,442 @@
+// Bounds of loops and termination (`highverify/loops.fc`), stages A4.2 and A4.4.
+//
+// A loop has a measure when one u8 carried value changes strictly in one direction at every
+// `next`. "Strictly" is proven for the machine value: if i + 1 can wrap to 0, there is no
+// proof. The values of a measure are different, so a range and a step bound their number.
+//
+// A recursive group has a measure when each function has one u8 parameter, and each call
+// inside the group passes a smaller value than the parameter of its caller. The lower bound
+// is 0, because the numbers are unsigned.
+//
+// Every answer "yes" of the solver has a certificate that fsolve/rup accepts. A loop is
+// Disproved only when the interpreter came back to an earlier state of it. Termination means
+// that a call ends with a result or with a trap.
+//
+// The contract of a callee is used only if all its results are proven against it.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fsolve/cdcl"
+)
+
+const (
+	MaxLoopInfo usize = 1024
+	MaxEdges    usize = 2048
+	MaxGroup    usize = 8 // functions of one recursive group
+	maxMeasured u32   = 8 // parameters that can be a measure
+
+	askYes   u8 = 1
+	askNo    u8 = 2 // the solver has a candidate
+	askMaybe u8 = 3
+)
+
+type LoopInfo struct {
+	Func    u32
+	Node    u32
+	Status  u8 // Proven: at most Backs repetitions; Disproved: endless for Args
+	Why     u8
+	Backs   u32 // how many times `next` can run; the body starts at most Backs+1 times
+	Carried u32 // the measure
+	Up      bool
+	Step    u32 // smallest change
+	Base    u32 // bound of its first value: the lowest if Up, else the highest
+	Args    [MaxArgsShown]u8
+	ArgN    u32
+}
+
+type FuncInfo struct {
+	InScope bool // the root can reach it
+	Status  u8   // Proven: every call ends
+	Why     u8
+	Node    u32  // loop or call without a proof
+	Loops   u32  // index of its first loop
+	LoopCnt u32
+	Recursive bool
+	Param   u32 // measure of a recursive function
+	Depth   u32 // largest number of nested calls of the group, 1 without recursion
+	Mem     Memory // see memory.fc
+}
+
+// edge is a call inside a recursive group. Bit j of Less[i]: argument j < parameter i.
+type edge struct {
+	From u32
+	To   u32
+	Node u32
+	Less [8]u8
+}
+
+type Analysis struct {
+	W       Work
+	Rel     Relate
+	Loops   [MaxLoopInfo]LoopInfo
+	LoopCnt u32
+	Funcs   [highmir.MaxFuncs]FuncInfo
+	edges   [MaxEdges]edge
+	edgeCnt u32
+	budget  u32
+	short   bool // some query had no answer
+	Asked   u32  // runs of the solver
+	mem     memWork
+}
+
+// ask decides `facts imply goal`.
+func (x *Analysis) ask(facts u32, goal u32) u8 {
+	w := &x.W
+	ob := Obligation{Facts: facts, Goal: goal}
+	x.Asked++
+	if w.vc.Full || !w.claim.Build(&w.vc, &ob, w.St.Ids.Spec[:]) || !w.blast.Build(&w.vc, &ob, &w.claim) { x.short = true; return askMaybe }
+	a := w.sat.Solve(&w.blast.F, x.budget)
+	if a == cdcl.Unsat && w.chk.Check(&w.blast.F, w.sat.Cert[:w.sat.CertLen]) { return askYes }
+	if a == cdcl.Sat { return askNo }
+	x.short = true
+	return askMaybe
+}
+
+// compare asks `a op b` and removes the terms of the question.
+func (x *Analysis) compare(facts u32, op u8, a u32, b u32) u8 {
+	top := x.W.vc.TermCount
+	r := x.ask(facts, x.W.vc.term(op, true, a, b, 0))
+	x.W.vc.TermCount = top
+	return r
+}
+
+func (x *Analysis) number(k u32) u32 { return x.W.vc.term(TConst, false, k, 0, 0) }
+
+func (x *Analysis) atMost(facts u32, t u32, k u32) bool {
+	top := x.W.vc.TermCount
+	r := x.compare(facts, TUle, t, x.number(k)) == askYes
+	x.W.vc.TermCount = top
+	return r
+}
+
+func (x *Analysis) atLeast(facts u32, t u32, k u32) bool {
+	top := x.W.vc.TermCount
+	r := x.compare(facts, TUle, x.number(k), t) == askYes
+	x.W.vc.TermCount = top
+	return r
+}
+
+// upper returns a proven upper bound: the smallest one, unless a query had no answer.
+func (x *Analysis) upper(facts u32, t u32) u32 {
+	var lo u32 = 0
+	var hi u32 = 255
+	for step := u32(0); step < 8 && lo < hi; step++ {
+		mid := (lo + hi) / 2
+		if x.atMost(facts, t, mid) { hi = mid } else { lo = mid + 1 }
+	}
+	return hi
+}
+
+func (x *Analysis) lower(facts u32, t u32) u32 {
+	var lo u32 = 0
+	var hi u32 = 255
+	for step := u32(0); step < 8 && lo < hi; step++ {
+		mid := (lo + hi + 1) / 2
+		if x.atLeast(facts, t, mid) { lo = mid } else { hi = mid - 1 }
+	}
+	return lo
+}
+
+// impossible reports whether the facts contradict each other: the place is never reached.
+func (x *Analysis) impossible(facts u32) bool {
+	top := x.W.vc.TermCount
+	r := x.ask(facts, x.W.vc.term(TConst, true, 0, 0, 0)) == askYes
+	x.W.vc.TermCount = top
+	return r
+}
+
+// stride returns the largest proven c with big - small >= c. `small < big` is proven.
+func (x *Analysis) stride(facts u32, small u32, big u32) u32 {
+	top := x.W.vc.TermCount
+	c := x.lower(facts, x.W.vc.term(TSub, false, big, small, 0))
+	x.W.vc.TermCount = top
+	if c == 0 { return 1 }
+	return c
+}
+
+func (x *Analysis) carried(l u32, k u32) u32 {
+	r := x.W.vc.Loops[l]
+	return x.W.vc.Listed[r.First+r.Count+k]
+}
+
+// steps is the number of values in lo..hi with distance `c`.
+func steps(lo u32, hi u32, c u32) u32 {
+	if lo > hi || c == 0 { return 0 }
+	return (hi-lo)/c + 1
+}
+
+// repeats bounds how many different iterations of loop `l` can reach a place with `facts`.
+func (x *Analysis) repeats(l u32, info const *LoopInfo, facts u32) u64 {
+	if x.impossible(facts) { return 0 }
+	if info.Status != Proven { return Endless }
+	if info.Backs == 0 { return 1 }
+	t := x.carried(l, info.Carried)
+	var n u32 = 0
+	if info.Up { n = steps(info.Base, x.upper(facts, t), info.Step) } else { n = steps(x.lower(facts, t), info.Base, info.Step) }
+	if n > info.Backs+1 { n = info.Backs + 1 }
+	return u64(n)
+}
+
+// measure tries carried value `k` of loop `l` in one direction. It returns false when the
+// value is no measure. A candidate that repeats a state in the interpreter gives Disproved.
+func (x *Analysis) measure(g const *highmir.Graph, f u32, l u32, k u32, up bool, info *LoopInfo) bool {
+	vc := &x.W.vc
+	cur := x.carried(l, k)
+	var c u32 = 255
+	for i := u32(0); i < vc.BackCount; i++ {
+		if vc.Backs[i].Loop != l { continue }
+		to := vc.Listed[vc.Backs[i].First+k]
+		facts := vc.Backs[i].Facts
+		small := cur
+		big := to
+		if !up { small = to; big = cur }
+		a := x.compare(facts, TUlt, small, big)
+		if a == askNo {
+			var r Result
+			out := x.W.replay(g, f, &r)
+			if out.Status == highmir.RunEndless && out.Func == f && out.Node == info.Node {
+				info.Status = Disproved
+				info.Why = WhyNone
+				info.Args = r.Args
+				info.ArgN = r.ArgN
+			}
+		}
+		if a != askYes { return false }
+		if s := x.stride(facts, small, big); s < c { c = s }
+	}
+	first := vc.Listed[vc.Loops[l].First+k]
+	var base u32 = 0
+	if up { base = x.lower(vc.Loops[l].Facts, first) } else { base = x.upper(vc.Loops[l].Facts, first) }
+	// `next` runs in different iterations, so the values at all of them are different too.
+	var lo u32 = 255
+	var hi u32 = 0
+	seen := false
+	for i := u32(0); i < vc.BackCount; i++ {
+		if vc.Backs[i].Loop != l || x.impossible(vc.Backs[i].Facts) { continue }
+		seen = true
+		if up {
+			lo = base
+			if h := x.upper(vc.Backs[i].Facts, cur); h > hi { hi = h }
+		} else {
+			hi = base
+			if h := x.lower(vc.Backs[i].Facts, cur); h < lo { lo = h }
+		}
+	}
+	var n u32 = 0
+	if seen { n = steps(lo, hi, c) }
+	if info.Status == Proven && info.Backs <= n { return true }
+	info.Status = Proven
+	info.Why = WhyNone
+	info.Backs = n
+	info.Carried = k
+	info.Up = up
+	info.Step = c
+	info.Base = base
+	return true
+}
+
+func (x *Analysis) loop(g const *highmir.Graph, f u32, l u32, info *LoopInfo) {
+	vc := &x.W.vc
+	*info = LoopInfo{Func: f, Node: vc.Loops[l].Node, Status: Unknown, Why: WhyMeasure}
+	seen := false
+	for i := u32(0); i < vc.BackCount; i++ { if vc.Backs[i].Loop == l { seen = true } }
+	if !seen { info.Status = Proven; info.Why = WhyNone; return }
+	x.short = false
+	n := g.Nodes[info.Node]
+	for k := u32(0); k < n.ArgCount && info.Status != Disproved; k++ {
+		if g.Erase(g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k])) != highmir.TU8 { continue }
+		_ = x.measure(g, f, l, k, true, info)
+		if info.Status != Disproved { _ = x.measure(g, f, l, k, false, info) }
+	}
+	if info.Status == Unknown && x.short { info.Why = WhyBudget }
+}
+
+func (x *Analysis) target(node u32, h u32) bool { return x.Rel.May(RTarget, node, h, 0) }
+
+// isU8 reports whether parameter `k` can be a measure.
+func isU8(g const *highmir.Graph, f u32, k u32) bool { return k < g.Funcs[f].ParamCount && g.Erase(g.TypeOf(g.Param(f, k))) == highmir.TU8 }
+
+func (x *Analysis) paramTerm(g const *highmir.Graph, f u32, k u32) u32 { return x.W.vc.env[g.Param(f, k)] }
+
+// calls records the calls of `f` that can lead back to `f`.
+func (x *Analysis) calls(g const *highmir.Graph, f u32) bool {
+	vc := &x.W.vc
+	for i := u32(0); i < vc.PointCount; i++ {
+		p := vc.Points[i]
+		op := g.Nodes[p.Node].Op
+		if op != highmir.NCall && op != highmir.NCallInd { continue }
+		for h := u32(0); h < g.FuncCount; h++ {
+			if !x.target(p.Node, h) || !x.Rel.SameGroup(f, h) { continue }
+			if usize(x.edgeCnt) >= MaxEdges { return false }
+			e := edge{From: f, To: h, Node: p.Node}
+			for a := u32(0); a < maxMeasured; a++ {
+				if !isU8(g, f, a) { continue }
+				for b := u32(0); b < maxMeasured; b++ {
+					if isU8(g, h, b) && x.compare(p.Facts, TUlt, vc.Listed[p.First+b], x.paramTerm(g, f, a)) == askYes { e.Less[a] |= u8(1) << u8(b) }
+				}
+			}
+			x.edges[x.edgeCnt] = e
+			x.edgeCnt++
+		}
+	}
+	return true
+}
+
+// group finds the functions of the recursive group of `f`.
+func (x *Analysis) group(g const *highmir.Graph, f u32, out *[MaxGroup]u32) (usize, bool) {
+	n := usize(0)
+	for h := u32(0); h < g.FuncCount; h++ {
+		if !x.Rel.SameGroup(f, h) { continue }
+		if n >= MaxGroup { return n, false }
+		out[n] = h
+		n++
+	}
+	return n, true
+}
+
+// descend chooses one parameter for each function of a recursive group, so that every call
+// inside the group passes a smaller value.
+func (x *Analysis) descend(g const *highmir.Graph, f u32) {
+	var who [MaxGroup]u32
+	n, fits := x.group(g, f, &who)
+	why := WhyMeasure
+	if !fits { why = WhyTooLarge }
+	if x.short { why = WhyBudget }
+	var pick [highmir.MaxFuncs]u32
+	found := false
+	var bad u32 = 0
+	for code := u32(0); code < 65536 && fits && !found; code++ {
+		c := code
+		ok := true
+		for i := usize(0); i < n; i++ {
+			pick[who[i]] = c % maxMeasured
+			c = c / maxMeasured
+			if !isU8(g, who[i], pick[who[i]]) { ok = false }
+		}
+		if c != 0 { break }
+		for i := u32(0); i < x.edgeCnt && ok; i++ {
+			e := x.edges[i]
+			if !x.Rel.SameGroup(f, e.From) { continue }
+			if (e.Less[pick[e.From]] & (u8(1) << u8(pick[e.To]))) == 0 { ok = false; bad = e.Node }
+		}
+		found = ok
+	}
+	if !found {
+		for i := u32(0); i < x.edgeCnt && bad == 0; i++ { if x.edges[i].From == f { bad = x.edges[i].Node } }
+		for i := usize(0); i < n; i++ {
+			h := &x.Funcs[who[i]]
+			h.Recursive = true
+			h.Depth = 0
+			if h.Status != Unknown { h.Status = Unknown; h.Why = why; h.Node = bad }
+		}
+		return
+	}
+	// All nested calls have different measures between `lo` and `hi`.
+	var hi u32 = 0
+	var lo u32 = 255
+	var c u32 = 255
+	for i := usize(0); i < n; i++ {
+		h := who[i]
+		if !x.W.vc.Generate(g, h) { continue }
+		mine := x.paramTerm(g, h, pick[h])
+		if v := x.upper(x.W.vc.ParamFacts, mine); v > hi { hi = v }
+		for k := u32(0); k < x.W.vc.PointCount; k++ {
+			p := x.W.vc.Points[k]
+			op := g.Nodes[p.Node].Op
+			if op != highmir.NCall && op != highmir.NCallInd { continue }
+			for j := usize(0); j < n; j++ {
+				if !x.target(p.Node, who[j]) || x.impossible(p.Facts) { continue }
+				arg := x.W.vc.Listed[p.First+pick[who[j]]]
+				if v := x.lower(p.Facts, arg); v < lo { lo = v }
+				if v := x.stride(p.Facts, arg, mine); v < c { c = v }
+			}
+		}
+	}
+	depth := steps(lo, hi, c)
+	if depth == 0 { depth = 1 }
+	for i := usize(0); i < n; i++ {
+		x.Funcs[who[i]].Recursive = true
+		x.Funcs[who[i]].Param = pick[who[i]]
+		x.Funcs[who[i]].Depth = depth
+	}
+}
+
+// contracts marks the result contracts that are not proven. A proof may use the contracts of
+// other functions, so a removed contract can remove more.
+func (x *Analysis) contracts(g const *highmir.Graph) {
+	for f := u32(0); f < g.FuncCount; f++ { x.W.vc.Distrust[f] = false }
+	for round := u32(0); round <= g.FuncCount; round++ {
+		changed := false
+		for f := u32(0); f < g.FuncCount; f++ {
+			if x.W.vc.Distrust[f] || !x.Funcs[f].InScope || g.KindOf(g.Funcs[f].Result) != highmir.TKRefined { continue }
+			ok := x.W.vc.Generate(g, f)
+			for i := u32(0); i < x.W.vc.ObCount && ok; i++ {
+				ob := x.W.vc.Obs[i]
+				if ob.Kind == ObResult && x.ask(ob.Facts, ob.Goal) != askYes { ok = false }
+			}
+			if !ok { x.W.vc.Distrust[f] = true; changed = true }
+		}
+		if !changed { return }
+	}
+}
+
+// Run analyses every function that a call of `root` can reach. `budget` is the number of
+// conflicts for one question to the solver. It returns false for an invalid graph.
+func (x *Analysis) Run(g const *highmir.Graph, root u32, budget u32) bool {
+	x.LoopCnt = 0
+	x.edgeCnt = 0
+	x.budget = budget
+	x.Asked = 0
+	if !highmir.Validate(g, &x.W.St.Check) || !x.W.St.Ids.Compute(g) || root >= g.FuncCount { return false }
+	_ = x.Rel.Analyze(g, root)
+	for f := u32(0); f < g.FuncCount; f++ {
+		x.Funcs[f] = FuncInfo{InScope: f == root || x.Rel.MayCall(root, f), Status: Proven, Depth: 1}
+		x.mem.done[f] = false
+	}
+	x.contracts(g)
+	for f := u32(0); f < g.FuncCount; f++ {
+		me := &x.Funcs[f]
+		if !me.InScope { continue }
+		me.Loops = x.LoopCnt
+		if !x.Rel.Complete { me.Status = Unknown; me.Why = WhyRelations; continue }
+		if !x.W.vc.Generate(g, f) { me.Status = Unknown; me.Why = WhyTooLarge; continue }
+		n := x.W.vc.LoopCount - 1
+		if usize(x.LoopCnt)+usize(n) > MaxLoopInfo { me.Status = Unknown; me.Why = WhyTooLarge; continue }
+		me.LoopCnt = n
+		for l := u32(1); l <= n; l++ {
+			info := &x.Loops[x.LoopCnt]
+			x.LoopCnt++
+			x.loop(g, f, l, info)
+			if info.Status != Proven && me.Status == Proven { me.Status = Unknown; me.Why = info.Why; me.Node = info.Node }
+			if info.Status == Disproved { me.Status = Disproved; me.Why = WhyNone; me.Node = info.Node }
+		}
+		if x.Rel.CallsUnknown(f) && me.Status == Proven { me.Status = Unknown; me.Why = WhyOutside }
+		x.short = false
+		if !x.Rel.May(RCalls, f, f, 0) { continue }
+		if !x.calls(g, f) { me.Status = Unknown; me.Why = WhyTooLarge }
+	}
+	if !x.Rel.Complete { x.memory(g); return true }
+	for f := u32(0); f < g.FuncCount; f++ {
+		if x.Funcs[f].InScope && !x.Funcs[f].Recursive && x.Rel.May(RCalls, f, f, 0) { x.descend(g, f) }
+	}
+	// Every function that can run during a call must end.
+	for f := u32(0); f < g.FuncCount; f++ {
+		if !x.Funcs[f].InScope || x.Funcs[f].Status != Proven { continue }
+		for h := u32(0); h < g.FuncCount; h++ {
+			if x.Funcs[h].Status != Proven && x.Funcs[h].Why != WhyCallee && x.Rel.MayCall(f, h) {
+				x.Funcs[f].Status = Unknown
+				x.Funcs[f].Why = WhyCallee
+				break
+			}
+		}
+	}
+	x.memory(g)
+	return true
+}
+
+// LoopOf returns the result for a loop node.
+func (x const *Analysis) LoopOf(node u32) LoopInfo {
+	for i := u32(0); i < x.LoopCnt; i++ { if x.Loops[i].Node == node { return x.Loops[i] } }
+	return LoopInfo{Status: Unknown, Why: WhyTooLarge}
+}

@@ -1,0 +1,220 @@
+package highverify_test with Globals
+
+// Stage A4.1. Each question has a pair of programs that differ in one operation.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
+	"github.com/fincore-lang/fverify/verify"
+)
+
+var rl highverify.Relate
+var and verify.AndersenState
+var text [65536]byte
+
+func relate(t *testing.T, src string, root string) u32 {
+	if !highmir.Parse(const []byte(src), &g, &p) { t.Error(string(p.Message())); return 0 }
+	if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); return 0 }
+	f, _ := g.FindFunc(const []byte(root))
+	if !rl.Analyze(&g, f) { t.Error("the analysis must be complete") }
+	return f
+}
+
+// obj returns the object of the k-th allocation node of the graph.
+func obj(k u32) u32 {
+	for o := u32(0); o < rl.ObjCount; o++ {
+		if rl.ObjKind[o] != highverify.ObjSite { continue }
+		if k == 0 { return o }
+		k--
+	}
+	return 0xFFFF
+}
+
+// dst returns the value of the last node with operation `op` in the graph.
+func dst(op u8) u32 {
+	var v u32 = 0
+	for i := u32(1); i < g.NodeCount; i++ { if g.Nodes[i].Op == op { v = g.Nodes[i].Dst } }
+	return v
+}
+
+func explained(t *testing.T, rel u32, a u32, b u32, c u32, want string) {
+	n := rl.Explain(rel, a, b, c, text[:])
+	if n == 0 { t.Error("no explanation"); return }
+	w := const []byte(want)
+	for i := usize(0); i+len(w) <= n; i++ { if ir.BytesEq(text[i:i+len(w)], w) { return } }
+	t.Error(string(text[:n]))
+}
+
+// %0 holds %1. The copy %3 = load %0 is %1 again; the store through the second reference to
+// the holder adds %2, so a later load reaches both.
+func TestPointsToThroughStore(t *testing.T) {
+	before := "func @f() -> ref {\n  %0: ref = new_obj 1\n  %1: ref = new_obj 1\n  %2: ref = new_obj 1\n  store %1, 0, %0\n  %3: ref = load %1, 0\n  ret %3\n}\n"
+	_ = relate(t, before, "f")
+	v := dst(highmir.NLoad)
+	if !rl.PointsTo(v, obj(0)) || rl.PointsTo(v, obj(1)) || rl.PointsTo(v, obj(2)) { t.Error("one object") }
+	after := "func @f() -> ref {\n  %0: ref = new_obj 1\n  %1: ref = new_obj 1\n  %2: ref = new_obj 1\n  store %1, 0, %0\n  %3: ref = new_obj 1\n  store %3, 0, %1\n  %4: ref = load %3, 0\n  store %4, 0, %2\n  %5: ref = load %1, 0\n  ret %5\n}\n"
+	_ = relate(t, after, "f")
+	v = dst(highmir.NLoad)
+	if !rl.PointsTo(v, obj(0)) || !rl.PointsTo(v, obj(2)) || rl.PointsTo(v, obj(1)) || rl.PointsTo(v, 0) { t.Error("the store through the copy reaches the second object") }
+	explained(t, highverify.RPointsTo, v, obj(2), 0, "Store(")
+	if rl.Explain(highverify.RPointsTo, v, obj(1), 0, text[:]) != 0 { t.Error("a false fact has no explanation") }
+	// Another field does not mix.
+	_ = relate(t, "func @f() -> ref {\n  %0: ref = new_obj 2\n  %1: ref = new_obj 1\n  store %0, 1, %1\n  %2: ref = load %0, 0\n  ret %2\n}\n", "f")
+	if rl.PointsTo(dst(highmir.NLoad), obj(1)) { t.Error("fields are separate") }
+}
+
+func TestEscapeByReceiver(t *testing.T) {
+	head := "func @f(%0: u8) -> ref {\n  %1: ref = new_buf %0 x 8\n  %2: ref = new_buf %0 x 8\n  %3: ref = slice %1, %0\n"
+	var b [1024]byte
+	n := join(b[:], head, "  %4: ref = nil\n  ret %4\n}\n")
+	f := relate(t, string(b[:n]), "f")
+	if rl.EscapesToResult(f, obj(0)) || rl.EscapesToGlobal(obj(0)) || rl.EscapesToUnknown(obj(0)) { t.Error("local") }
+	n = join(b[:], head, "  ret %3\n}\n")
+	f = relate(t, string(b[:n]), "f")
+	if !rl.EscapesToResult(f, obj(0)) || rl.EscapesToGlobal(obj(0)) || rl.EscapesToResult(f, obj(1)) { t.Error("a returned slice needs the lifetime of the caller") }
+	explained(t, highverify.RReturned, f, obj(0), 0, "Ret(")
+	n = join(b[:], head, "  global_store 5, %3\n  %4: ref = nil\n  ret %4\n}\n")
+	f = relate(t, string(b[:n]), "f")
+	if rl.EscapesToResult(f, obj(0)) || !rl.EscapesToGlobal(obj(0)) || rl.EscapesToGlobal(obj(1)) { t.Error("a global store needs the lifetime of the program") }
+	// Through another object, and into memory of an unknown caller.
+	_ = relate(t, "func @f(%0: ref) -> u8 {\n  %1: ref = new_obj 1\n  %2: ref = new_obj 1\n  store %1, 0, %2\n  store %0, 3, %1\n  %3: u8 = const 0\n  ret %3\n}\n", "f")
+	if !rl.EscapesToUnknown(obj(0)) || !rl.EscapesToUnknown(obj(1)) || rl.EscapesToGlobal(obj(1)) { t.Error("memory of the caller") }
+}
+
+func TestCycleBetweenObjects(t *testing.T) {
+	open := "func @f() -> u8 {\n  %0: ref = new_obj 2\n  %1: ref = new_obj 2\n  %2: ref = new_obj 2\n  store %0, 0, %1\n  store %1, 1, %2\n"
+	var b [1024]byte
+	n := join(b[:], open, "  %3: u8 = const 0\n  ret %3\n}\n")
+	_ = relate(t, string(b[:n]), "f")
+	if rl.InCycle(obj(0)) || rl.InCycle(obj(1)) || rl.InCycle(obj(2)) { t.Error("a chain") }
+	n = join(b[:], open, "  store %2, 0, %0\n  %3: u8 = const 0\n  ret %3\n}\n")
+	_ = relate(t, string(b[:n]), "f")
+	if !rl.InCycle(obj(0)) || !rl.InCycle(obj(1)) || !rl.InCycle(obj(2)) { t.Error("the back edge closes the cycle") }
+	explained(t, highverify.RReach, obj(0), obj(0), 0, "heap(")
+}
+
+const pingBody = "func @ping(%0: fn(u8) -> u8, %1: u8) -> u8 {\n  %2: u8 = call_indirect %0(%1)\n  ret %2\n}\n"
+
+func TestRecursionThroughIndirectCall(t *testing.T) {
+	var b [2048]byte
+	n := join(b[:], pingBody, "func @pong(%0: u8) -> u8 {\n  ret %0\n}\nfunc @main(%0: u8) -> u8 {\n  %1: fn(u8) -> u8 = func_ref @pong\n  %2: u8 = call @ping(%1, %0)\n  ret %2\n}\n")
+	_ = relate(t, string(b[:n]), "main")
+	if rl.Recursive(0) || rl.Recursive(1) || rl.SameGroup(0, 1) || !rl.MayCall(0, 1) || !rl.MayCall(2, 1) { t.Error("no recursion") }
+	n = join(b[:], pingBody, "func @pong(%0: u8) -> u8 {\n  %1: fn(u8) -> u8 = func_ref @pong\n  %2: u8 = call @ping(%1, %0)\n  ret %2\n}\nfunc @main(%0: u8) -> u8 {\n  %1: fn(u8) -> u8 = func_ref @pong\n  %2: u8 = call @ping(%1, %0)\n  ret %2\n}\n")
+	_ = relate(t, string(b[:n]), "main")
+	if !rl.Recursive(0) || !rl.Recursive(1) || rl.Recursive(2) || !rl.SameGroup(0, 1) || rl.SameGroup(0, 2) { t.Error("the indirect call closes the recursion of two functions") }
+	explained(t, highverify.RCalls, 0, 0, 0, "CallIndirect(")
+	// With an unknown function value every function can be called again.
+	_ = relate(t, pingBody, "ping")
+	if !rl.CallsUnknown(0) || !rl.Recursive(0) { t.Error("an unknown target is never excluded") }
+}
+
+func TestUnknownCodeAndFullTables(t *testing.T) {
+	// The unknown function may link the two objects that it gets.
+	_ = relate(t, "func @f(%0: fn(ref, ref) -> ref) -> ref {\n  %1: ref = new_obj 1\n  %2: ref = new_obj 1\n  %3: ref = new_obj 1\n  %4: ref = call_indirect %0(%1, %2)\n  %5: ref = load %1, 0\n  ret %5\n}\n", "f")
+	v := dst(highmir.NLoad)
+	if !rl.PointsTo(v, obj(1)) || !rl.PointsTo(v, 0) || rl.PointsTo(v, obj(2)) || !rl.EscapesToUnknown(obj(0)) || rl.EscapesToUnknown(obj(2)) || !rl.InCycle(obj(0)) { t.Error("effects of unknown code") }
+
+	rl.Clear()
+	for i := u32(0); i < 400; i++ {
+		rl.Fact(highverify.FAlloc, i, i+1, 0)
+		rl.Fact(highverify.FAssign, i, (i+1)%400, 0)
+	}
+	if rl.Solve() || rl.Complete || !rl.PointsTo(1, 7) || !rl.EscapesToGlobal(3) || !rl.InCycle(9) || !rl.Recursive(0) { t.Error("a full table must not exclude anything") }
+	if rl.Explain(highverify.RPointsTo, 0, 1, 0, text[:]) != 0 { t.Error("no explanation without a result") }
+	rl.Clear()
+	for i := u32(0); i < 32769; i++ { rl.Fact(highverify.FAssign, 1, 2, 0) }
+	if rl.Solve() || !rl.InCycle(1) { t.Error("too many facts") }
+}
+
+const refVals u32 = 8
+const refObjs u32 = 5
+
+// A naive least fixed point: sets as bits, all constraints again until nothing changes.
+func reference(pts *[9]u32, heap *[6]u32) {
+	for i := usize(0); i < 9; i++ { pts[i] = 0 }
+	for i := usize(0); i < 6; i++ { heap[i] = 0 }
+	for round := u32(0); round < 100; round++ {
+		changed := false
+		for i := usize(0); i < rl.FactCnt; i++ {
+			x := rl.Facts[i]
+			if x.Kind == highverify.FStore {
+				for o := u32(1); o <= refObjs; o++ {
+					if (pts[x.A] & (u32(1) << o)) != 0 && (heap[o]|pts[x.C]) != heap[o] { heap[o] |= pts[x.C]; changed = true }
+				}
+				continue
+			}
+			old := pts[x.A]
+			if x.Kind == highverify.FAlloc { pts[x.A] |= u32(1) << x.B }
+			if x.Kind == highverify.FAssign { pts[x.A] |= pts[x.B] }
+			if x.Kind == highverify.FLoad {
+				for o := u32(1); o <= refObjs; o++ { if (pts[x.B] & (u32(1) << o)) != 0 { pts[x.A] |= heap[o] } }
+			}
+			if pts[x.A] != old { changed = true }
+		}
+		if !changed { return }
+	}
+}
+
+// The same random facts through the Datalog node, SolveAndersen and the naive reference.
+// All facts use field 0, because SolveAndersen has one field for each object.
+func TestSameFactsAsAndersen(t *testing.T) {
+	var seed u32 = 7
+	var edges u32 = 0
+	for round := u32(0); round < 400; round++ {
+		rl.Clear()
+		m.Reset("facts", ir.LayoutX64())
+		var none [1]u32
+		f := m.AddFunc("f", none[:0], ir.TyVoid)
+		blk := m.AddBlock(f, ir.HintNone)
+		pt := m.Types.InternPtr(ir.TyI64, ir.AddrStack, true)
+		var val [9]u32
+		for v := u32(1); v <= refVals; v++ { val[v] = m.EmitConstInt(blk, ir.TyI64, 0) }
+		var site [6]u32
+		for o := u32(1); o <= refObjs; o++ { site[o] = m.AddAllocSite(f, ir.TyI64, 1) }
+		n := 4 + round%14
+		for k := u32(0); k < n; k++ {
+			seed = seed*1103515245 + 12345
+			op := (seed >> 16) % 5
+			a := (seed>>19)%refVals + 1
+			b := (seed>>23)%refVals + 1
+			if op == 0 || k < 3 {
+				o := (seed>>26)%refObjs + 1
+				rl.Fact(highverify.FAlloc, a, o, 0)
+				_ = m.Emit(blk, ir.Inst{Op: ir.OpAlloca, Dst: val[a], TypeID: pt, A: site[o]})
+			} else if op == 1 {
+				rl.Fact(highverify.FAssign, a, b, 0)
+				_ = m.Emit(blk, ir.Inst{Op: ir.OpCopy, Dst: val[a], TypeID: pt, A: val[b]})
+			} else if op == 2 {
+				rl.Fact(highverify.FLoad, a, b, 0)
+				_ = m.Emit(blk, ir.Inst{Op: ir.OpLoad, Dst: val[a], TypeID: pt, A: val[b]})
+			} else {
+				rl.Fact(highverify.FStore, a, 0, b)
+				_ = m.Emit(blk, ir.Inst{Op: ir.OpStore, TypeID: pt, A: val[a], B: val[b]})
+			}
+		}
+		if !rl.Solve() { t.Error("complete"); return }
+		verify.SolveAndersen(&m, &and)
+		if !and.Converged { t.Error("Andersen converges"); return }
+		var pts [9]u32
+		var heap [6]u32
+		reference(&pts, &heap)
+		for v := u32(1); v <= refVals; v++ {
+			for o := u32(1); o <= refObjs; o++ {
+				want := (pts[v] & (u32(1) << o)) != 0
+				if want { edges++ }
+				if rl.PointsTo(v, o) != want { t.Error("Datalog differs from the reference"); return }
+				if and.ValPts[val[v]].Has(site[o]) != want { t.Error("Andersen differs from the reference"); return }
+			}
+		}
+		for a := u32(1); a <= refObjs; a++ {
+			for b := u32(1); b <= refObjs; b++ {
+				want := (heap[a] & (u32(1) << b)) != 0
+				if rl.May(highverify.RHeap, a, 0, b) != want || and.FieldPts[site[a]].Has(site[b]) != want { t.Error("heap edges"); return }
+			}
+		}
+	}
+	if edges < 1000 { t.Error("the graphs are too small") }
+}

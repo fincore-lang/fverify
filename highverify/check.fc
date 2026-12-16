@@ -31,6 +31,13 @@ const (
 	WhyAbstract   u8 = 3 // the candidate did not fail in the interpreter
 	WhyCheck      u8 = 4 // the checker refused the certificate of the solver
 	WhyStore      u8 = 5 // the proof could not be stored
+	// Reasons of loops.fc and memory.fc
+	WhyMeasure    u8 = 6 // no value goes strictly in one direction
+	WhyCallee     u8 = 7 // a called function has no result of this kind
+	WhyOutside    u8 = 8 // unknown code can run
+	WhyRelations  u8 = 9 // a table of the relational analysis is full
+	WhySize       u8 = 10 // the size of a buffer may overflow 32 bits
+	WhyGrowth     u8 = 11 // live memory grows without a known bound
 
 	MaxArgsShown usize = 8
 
@@ -106,6 +113,12 @@ func WhyText(why u8) string {
 	if why == WhyAbstract { return "the contract of a callee or the content of an array is not enough to decide; a candidate did not fail in the interpreter" }
 	if why == WhyCheck { return "the certificate was refused by the checker" }
 	if why == WhyStore { return "the proof could not be stored" }
+	if why == WhyMeasure { return "no value goes strictly in one direction" }
+	if why == WhyCallee { return "a called function has no known bound" }
+	if why == WhyOutside { return "a function outside the graph can run" }
+	if why == WhyRelations { return "a table of the relational analysis is full" }
+	if why == WhySize { return "the size of a buffer may overflow 32 bits" }
+	if why == WhyGrowth { return "live memory grows without a known bound" }
 	return "unknown"
 }
 
@@ -131,8 +144,28 @@ func CheckCertificate(w *Work, g const *highmir.Graph, f u32, k u32, cert const 
 
 // confirm runs the candidate of the solver in the interpreter.
 func (w *Work) confirm(g const *highmir.Graph, f u32, k u32, r *Result) bool {
+	out := w.replay(g, f, r)
+	if out.Status != highmir.RunTrap { return false }
+	ob := w.vc.Obs[k]
+	if ob.Kind == ObParam { return out.Trap == highmir.TrapParam && out.Site == ob.Node && out.Func+1 == ob.Uses }
+	if ob.Kind == ObResult { return out.Trap == highmir.TrapResult && out.Func == f }
+	trap := highmir.TrapNone
+	if ob.Kind == ObRefine { trap = highmir.TrapRefine }
+	if ob.Kind == ObYield { trap = highmir.TrapYield }
+	if ob.Kind == ObOverflow { trap = highmir.TrapOverflow }
+	if ob.Kind == ObBounds { trap = highmir.TrapBounds }
+	if ob.Kind == ObRem { trap = highmir.TrapRem }
+	if ob.Kind == ObSize { trap = highmir.TrapSize }
+	if ob.Kind == ObInit { trap = highmir.TrapInit }
+	if ob.Kind == ObNext { trap = highmir.TrapNext }
+	if ob.Kind == ObBreak { trap = highmir.TrapBreak }
+	return trap != highmir.TrapNone && out.Trap == trap && out.Node == ob.Node
+}
+
+// replay runs `f` with the arguments of the last solution and shows them in `r`.
+func (w *Work) replay(g const *highmir.Graph, f u32, r *Result) highmir.Outcome {
 	n := g.Funcs[f].ParamCount
-	if n > 64 { return false }
+	if n > 64 { return highmir.Outcome{Status: highmir.RunInvalid} }
 	var args [64]u64
 	for i := u32(0); i < w.claim.count; i++ {
 		t := w.claim.order[i]
@@ -144,19 +177,9 @@ func (w *Work) confirm(g const *highmir.Graph, f u32, k u32, r *Result) bool {
 			if w.sat.Value(cnf.VarOf(w.blast.bits[t][b])) { args[x.A-1] |= u64(1) << u64(b) }
 		}
 	}
-	out := w.in.Run(g, f, args[:n], 1000000)
-	if out.Status != highmir.RunTrap { return false }
-	ob := w.vc.Obs[k]
-	hit := false
-	if ob.Kind == ObParam { hit = out.Trap == highmir.TrapParam && out.Site == ob.Node && out.Func+1 == ob.Uses }
-	if ob.Kind == ObResult { hit = out.Trap == highmir.TrapResult && out.Func == f }
-	if ob.Kind == ObRefine { hit = out.Trap == highmir.TrapRefine && out.Node == ob.Node }
-	if ob.Kind == ObYield { hit = out.Trap == highmir.TrapYield && out.Node == ob.Node }
-	if ob.Kind == ObOverflow { hit = out.Trap == highmir.TrapOverflow && out.Node == ob.Node }
-	if ob.Kind == ObBounds { hit = out.Trap == highmir.TrapBounds && out.Node == ob.Node }
 	r.ArgN = n
 	for i := usize(0); i < MaxArgsShown && i < usize(n); i++ { r.Args[i] = u8(args[i]) }
-	return hit
+	return w.in.Run(g, f, args[:n], 1000000)
 }
 
 // decide runs the solver. After Proven the certificate is in w.sat.Cert.

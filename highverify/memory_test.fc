@@ -1,0 +1,230 @@
+package highverify_test with Globals
+
+// Stage A4.3. `within` compares the bounds with every execution of a small program.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+const B usize = 0
+const S usize = 1
+
+// body is a loop of 100 iterations with one buffer of 4096 bytes in each.
+func repeated(carried string, use string, next string, last string) string {
+	var n usize = 0
+	parts := [9]string{"func @f() -> u8 {\n  %0: u8 = const 0\n  %1: u8 = const 1\n  %2: u8 = const 100\n  %3: ref = nil\n  loop (%4: u8 = %0", carried, ") {\n    %6: bool = ult %4, %2\n    if %6 {\n      yield\n    } else {\n      break\n    }\n    %7: ref = new_buf %1 x 4096\n    write %7[%0], %4\n", use, "    %9: u8 = add.trap %4, %1\n    next %9", next, "\n  }\n", last, "  ret %0\n}\n"}
+	for i := usize(0); i < 9; i++ {
+		b := const []byte(parts[i])
+		for k := usize(0); k < len(b); k++ { src[n] = b[k]; n++ }
+	}
+	return string(src[:n])
+}
+
+func within(t *testing.T, f u32, limA u64, limB u64, exact bool) {
+	m := an.Funcs[f].Mem
+	if m.Status != highverify.Proven { t.Error("memory must have a bound"); t.Error(highverify.WhyText(m.Why)); return }
+	params := g.Funcs[f].ParamCount
+	isRef := g.TypeOf(0) == 0 && g.Funcs[f].Result == highmir.TRef
+	var peak [2]u64
+	var asked [2]u64
+	var kept [2]u64
+	for a := u64(0); a <= limA; a++ {
+		for b := u64(0); b <= limB; b++ {
+			args := [2]u64{a, b}
+			r := it.Run(&g, f, args[:params], 1000000)
+			if r.Status == highmir.RunLimit { t.Error("the interpreter reached a limit"); return }
+			if r.Status == highmir.RunTrap && r.Trap == highmir.TrapParam && r.Site == 0 { continue }
+			u := it.Usage(isRef && r.Status == highmir.RunOk)
+			if u.Peak > peak[B] { peak[B] = u.Peak }
+			if u64(u.PeakCount) > peak[S] { peak[S] = u64(u.PeakCount) }
+			if u.Requested > asked[B] { asked[B] = u.Requested }
+			if u64(u.Objects) > asked[S] { asked[S] = u64(u.Objects) }
+			if u.Retained > kept[B] { kept[B] = u.Retained }
+		}
+	}
+	for d := usize(0); d < 2; d++ { if m.Peak[d] < peak[d] || m.Requested[d] < asked[d] { t.Error("an execution needs more than the bound") } }
+	if m.Retained[B] < kept[B] { t.Error("more memory stays than the bound") }
+	if exact && (m.Peak[B] != peak[B] || m.Peak[S] != peak[S] || m.Requested[B] != asked[B] || m.Retained[B] != kept[B]) { t.Error("the bound is not exact") }
+}
+
+func numbers(t *testing.T, f u32, peak u64, slots u64, requested u64, retained u64, what string) {
+	m := an.Funcs[f].Mem
+	if m.Status != highverify.Proven || m.Peak[B] != peak || m.Peak[S] != slots || m.Requested[B] != requested || m.Retained[B] != retained { t.Error(what); t.Error(highverify.WhyText(m.Why)) }
+}
+
+func siteOf(k u32) highverify.SiteInfo {
+	for i := u32(1); i < g.NodeCount; i++ {
+		if g.Nodes[i].Op != highmir.NNewBuf && g.Nodes[i].Op != highmir.NNewObj { continue }
+		if k == 0 { return an.Site(i) }
+		k--
+	}
+	return highverify.SiteInfo{}
+}
+
+// The mandatory numbers of A4.3.
+func TestHundredBuffers(t *testing.T) {
+	// The carried buffer %5 exists in all variants of the text, so the numbers stay the same.
+	none := repeated(", %5: u8 = %0", "    %8: u8 = read %7[%0]\n", ", %8", "")
+	f := analyse(t, none, "f", Budget)
+	numbers(t, f, 4096, 1, 409600, 0, "one buffer at a time")
+	s := siteOf(0)
+	if !s.Reuse || s.Live != 1 || s.Exec != 100 || s.Bytes != 4096 { t.Error("the slot can be used again") }
+	within(t, f, 0, 0, true)
+
+	previous := repeated(", %5: ref = %3", "    %8: bool = eq %5, %3\n", ", %7", "")
+	f = analyse(t, previous, "f", Budget)
+	numbers(t, f, 8192, 2, 409600, 0, "the previous buffer is still live")
+	s = siteOf(0)
+	if s.Reuse || s.Live != 2 { t.Error("two slots") }
+
+	// A slice of the first buffer lives until it is read after the loop.
+	first := "func @f() -> u8 {\n  %0: u8 = const 0\n  %1: u8 = const 1\n  %2: u8 = const 100\n  %3: ref = nil\n  %4: ref = loop (%5: u8 = %0, %6: ref = %3) {\n    %7: bool = ult %5, %2\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ref = new_buf %1 x 4096\n    write %8[%0], %5\n    %9: bool = eq %5, %0\n" +
+		"    %10: ref = if %9 {\n      %11: ref = slice %8, %1\n      yield %11\n    } else {\n      yield %6\n    }\n    %12: u8 = add.trap %5, %1\n    next %12, %10\n  }\n  %13: u8 = read %4[%0]\n  ret %13\n}\n"
+	f = analyse(t, first, "f", Budget)
+	numbers(t, f, 8192, 2, 409600, 0, "the first buffer is still live")
+	if siteOf(0).Reuse { t.Error("the slot of the first buffer is not free") }
+	within(t, f, 0, 0, true)
+
+	// The rule for memory is coarse: it does not see that a new store replaces the old one.
+	global := repeated(", %5: u8 = %0", "    %8: u8 = const 0\n    global_store 0, %7\n", ", %8", "")
+	f = analyse(t, global, "f", Budget)
+	numbers(t, f, 409600, 100, 409600, 409600, "a global cell can hold each buffer")
+	within(t, f, 0, 0, false)
+}
+
+const twoBuffers = "func @f(%0: {u8 | ule(self, 20)}, %1: bool) -> u8 {\n  %2: u8 = const 0\n  %3: ref = new_buf %0 x 10\n"
+
+func TestSequenceBranchAndReturn(t *testing.T) {
+	var b [4096]byte
+	use := "  %4: u8 = add.trap %0, %0\n  %5: ref = new_buf %4 x 1\n"
+	// One after the other: the first is dead when the second starts.
+	n := join(b[:], twoBuffers, use)
+	n += join(b[n:], "  %6: ref = slice %5, %2\n", "  ret %2\n}\n")
+	f := analyse(t, string(b[:n]), "f", Budget)
+	numbers(t, f, 200, 1, 240, 0, "sequence")
+	within(t, f, 20, 1, true)
+	// Both at the same time.
+	n = join(b[:], twoBuffers, use)
+	n += join(b[n:], "  %6: ref = slice %3, %2\n", "  ret %2\n}\n")
+	f = analyse(t, string(b[:n]), "f", Budget)
+	numbers(t, f, 240, 2, 240, 0, "overlap")
+	within(t, f, 20, 1, true)
+	// Two branches, and an early return in front of a large buffer.
+	f = analyse(t, "func @f(%0: {u8 | ule(self, 20)}, %1: bool) -> ref {\n  %2: u8 = const 5\n  %3: bool = ult %0, %2\n  if %3 {\n    %4: ref = new_buf %0 x 1\n    ret %4\n  } else {\n    yield\n  }\n  %5: ref = if %1 {\n    %6: ref = new_buf %0 x 3\n    yield %6\n  } else {\n    %7: ref = new_obj 4\n    %8: ref = new_obj 1\n    yield %7\n  }\n  ret %5\n}\n", "f", Budget)
+	numbers(t, f, 60, 2, 60, 60, "branches")
+	within(t, f, 20, 1, true)
+}
+
+func TestLoopWithBranches(t *testing.T) {
+	f := analyse(t, "func @f(%0: {u8 | ule(self, 9)}, %1: bool) -> u8 {\n  %2: u8 = const 0\n  %3: u8 = const 1\n  loop (%4: u8 = %2) {\n    %5: bool = ult %4, %0\n    if %5 {\n      yield\n    } else {\n      break\n    }\n    if %1 {\n      %6: ref = new_buf %4 x 7\n      yield\n    } else {\n      %7: ref = new_buf %3 x 50\n      %8: ref = new_buf %3 x 6\n      yield\n    }\n    %9: u8 = add.trap %4, %3\n    next %9\n  }\n  ret %2\n}\n", "f", Budget)
+	numbers(t, f, 56, 1, 9*56+56, 0, "the larger branch in each iteration")
+	within(t, f, 9, 1, false)
+	// An endless loop can have constant memory. The sum has no bound.
+	f = analyse(t, "func @f(%0: u8) -> u8 {\n  loop () {\n    %1: ref = new_buf %0 x 2\n    next\n  }\n  ret %0\n}\n", "f", Budget)
+	numbers(t, f, 510, 1, highverify.Endless, 0, "a service")
+	if an.Funcs[f].Status == highverify.Proven { t.Error("it does not end") }
+	f = analyse(t, "func @f(%0: u8) -> u8 {\n  loop () {\n    %1: ref = new_buf %0 x 2\n    global_store 0, %1\n    next\n  }\n  ret %0\n}\n", "f", Budget)
+	if an.Funcs[f].Mem.Status != highverify.Unknown || an.Funcs[f].Mem.Why != highverify.WhyGrowth { t.Error("it can grow without a bound") }
+}
+
+func TestCallsAndReturnedMemory(t *testing.T) {
+	make := "func @make(%0: {u8 | ule(self, 8)}) -> ref {\n  %1: ref = new_buf %0 x 100\n  %2: ref = new_obj 1\n  %3: ref = new_buf %0 x 4\n  store %2, 0, %3\n  ret %2\n}\n"
+	var b [4096]byte
+	n := join(b[:], make, "func @f(%0: {u8 | ule(self, 8)}, %1: {u8 | ule(self, 6)}) -> u8 {\n  %2: u8 = const 0\n  %3: u8 = const 1\n  loop (%4: u8 = %2) {\n    %5: bool = ult %4, %1\n    if %5 {\n      yield\n    } else {\n      break\n    }\n    %6: ref = call @make(%0)\n    %7: ref = load %6, 0\n    %8: u8 = add.trap %4, %3\n    next %8\n  }\n  ret %2\n}\n")
+	f := analyse(t, string(b[:n]), "f", Budget)
+	m := an.Funcs[0].Mem
+	if m.Retained[B] != 40 || m.Retained[S] != 2 || m.Peak[B] != 800 || m.Requested[B] != 840 { t.Error("summary of the callee") }
+	numbers(t, f, 800, 2, 6*840, 0, "the objects of one call die before the next")
+	within(t, f, 8, 6, false)
+	// The caller keeps the result of the previous call.
+	n = join(b[:], make, "func @f(%0: {u8 | ule(self, 8)}, %1: {u8 | ule(self, 6)}) -> ref {\n  %2: u8 = const 0\n  %3: u8 = const 1\n  %4: ref = nil\n  %5: ref = loop (%6: u8 = %2, %7: ref = %4) {\n    %8: bool = ult %6, %1\n    if %8 {\n      yield\n    } else {\n      break %7\n    }\n    %9: ref = call @make(%0)\n    %10: bool = eq %7, %9\n    %11: u8 = add.trap %6, %3\n    next %11, %9\n  }\n  ret %5\n}\n")
+	f = analyse(t, string(b[:n]), "f", Budget)
+	numbers(t, f, 840, 4, 6*840, 40, "the previous result is live during the call")
+	within(t, f, 8, 6, false)
+	// The callee stores its buffer in an object of the caller, so it is live after the call.
+	n = join(b[:], "func @put(%0: ref) -> u8 {\n  %1: u8 = const 1\n  %2: ref = new_buf %1 x 30\n  store %0, 0, %2\n  ret %1\n}\n", "func @f(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: ref = new_obj 1\n  %3: u8 = call @put(%2)\n  %4: u8 = const 1\n  %5: ref = new_buf %4 x 50\n  %6: ref = load %2, 0\n  %7: u8 = read %6[%1]\n  ret %7\n}\n")
+	f = analyse(t, string(b[:n]), "f", Budget)
+	if an.Funcs[0].Mem.Retained[B] != 30 { t.Error("a store in an object of the caller stays") }
+	numbers(t, f, 88, 3, 88, 0, "the stored buffer is live during the next allocation")
+	within(t, f, 0, 0, true)
+	// A list: each new object holds the previous one, so nothing dies.
+	n = join(b[:], "func @push(%0: ref) -> ref {\n  %1: ref = new_obj 1\n  store %1, 0, %0\n  ret %1\n}\n", "func @f(%0: {u8 | ule(self, 8)}) -> ref {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = nil\n  %4: ref = loop (%5: u8 = %1, %6: ref = %3) {\n    %7: bool = ult %5, %0\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ref = call @push(%6)\n    %9: u8 = add.trap %5, %2\n    next %9, %8\n  }\n  ret %4\n}\n")
+	f = analyse(t, string(b[:n]), "f", Budget)
+	numbers(t, f, 64, 8, 64, 64, "a list of 8 objects")
+	within(t, f, 8, 0, true)
+}
+
+const recursive = "func @rec(%0: {u8 | ule(self, 20)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_buf %2 x 16\n  %4: bool = eq %0, %1\n  if %4 {\n    ret %0\n  } else {\n    yield\n  }\n  %5: u8 = sub.trap %0, %2\n  %6: u8 = call @rec(%5)\n  write %3[%1], %6\n  ret %6\n}\n"
+
+func TestRecursiveGroupHasAnInductiveBound(t *testing.T) {
+	f := analyse(t, recursive, "rec", Budget)
+	if an.Funcs[f].Depth != 21 { t.Error("depth") }
+	numbers(t, f, 21*16, 21, 21*16, 0, "each level keeps its buffer")
+	within(t, f, 20, 0, true)
+	// The clauses accept this bound and refuse every smaller one.
+	if !an.BoundHolds(highverify.Bytes, 21, 16, 0) || an.BoundHolds(highverify.Bytes, 21, 15, 0) || an.BoundHolds(highverify.Slots, 21, 0, 0) { t.Error("inductive check") }
+
+	// Without the use after the call the buffer is dead before it, but still 16 bytes.
+	f = analyse(t, swap(recursive, "  write %3[%1], %6\n", ""), "rec", Budget)
+	numbers(t, f, 21*16, 21, 21*16, 0, "the rule gives one step for each level")
+	within(t, f, 20, 0, false)
+	// The same argument again: no level, no bound.
+	f = analyse(t, swap(recursive, "call @rec(%5)", "call @rec(%0)"), "rec", Budget)
+	if an.Funcs[f].Mem.Status != highverify.Unknown || an.Funcs[f].Mem.Peak[B] != highverify.Endless { t.Error("no bound without a measure") }
+	// A tree of calls: the depth bounds the peak, but not the sum.
+	f = analyse(t, swap(recursive, "  write %3[%1], %6\n", "  %7: u8 = call @rec(%5)\n  write %3[%1], %7\n"), "rec", Budget)
+	numbers(t, f, 21*16, 21, highverify.Endless, 0, "two calls in each level")
+	within(t, f, 8, 0, false)
+
+	// Two functions, and a list that stays.
+	f = analyse(t, "func @a(%0: {u8 | ule(self, 10)}) -> ref {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_obj 2\n  %4: bool = eq %0, %1\n  if %4 {\n    ret %3\n  } else {\n    yield\n  }\n  %5: u8 = sub.trap %0, %2\n  %6: ref = call @b(%5)\n  store %3, 0, %6\n  ret %3\n}\n" +
+		"func @b(%0: u8) -> ref {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ref = new_buf %2 x 10\n  %4: bool = eq %0, %1\n  if %4 {\n    ret %3\n  } else {\n    yield\n  }\n  %5: u8 = sub.trap %0, %2\n  %6: ref = call @a(%5)\n  ret %6\n}\n", "a", Budget)
+	within(t, f, 10, 0, false)
+	if an.Funcs[f].Mem.Retained[B] < 6*16 { t.Error("the list stays") }
+}
+
+func TestSizeOverflow(t *testing.T) {
+	// 255 * 16843009 = 2^32 - 1 is the largest size.
+	f := analyse(t, "func @f(%0: u8) -> u8 {\n  %1: ref = new_buf %0 x 16843009\n  ret %0\n}\n", "f", Budget)
+	numbers(t, f, 4294967295, 1, 4294967295, 0, "the last size that fits")
+	big := "func @f(%0: u8) -> u8 {\n  %1: ref = new_buf %0 x 16843010\n  ret %0\n}\n"
+	f = analyse(t, big, "f", Budget)
+	if an.Funcs[f].Mem.Status != highverify.Disproved || an.Funcs[f].Mem.Why != highverify.WhySize { t.Error("the size overflows for 255") }
+	if g.Nodes[an.Funcs[f].Mem.Node].Op != highmir.NNewBuf { t.Error("the report must name the node") }
+	f = analyse(t, swap(big, "%0: u8", "%0: {u8 | ne(self, 255)}"), "f", Budget)
+	if an.Funcs[f].Mem.Status != highverify.Proven { t.Error("the contract excludes the overflow") }
+	// The caller never passes 255, but the callee does not say so.
+	var b [1024]byte
+	n := join(b[:], big, "func @g(%0: {u8 | ule(self, 3)}) -> u8 {\n  %1: u8 = call @f(%0)\n  ret %1\n}\n")
+	f = analyse(t, string(b[:n]), "g", Budget)
+	if an.Funcs[f].Mem.Status != highverify.Unknown || an.Funcs[f].Mem.Why != highverify.WhyCallee { t.Error("unknown callee") }
+}
+
+// Three functions with 400 loops each do not fit in the table of 1024 loops. The last one has
+// no loop results, so its memory must be unknown too.
+func TestFullLoopTableGivesNoMemoryBound(t *testing.T) {
+	g.Reset()
+	names := [3]string{"a", "b", "c"}
+	var none [1]u32
+	for f := u32(0); f < 3; f++ {
+		_ = g.NewFunc(const []byte(names[f]))
+		arg := g.AddParam(f, highmir.TU8)
+		g.SetResult(f, highmir.TU8)
+		r := g.Body(f)
+		if f > 0 {
+			args := [1]u32{arg}
+			_ = g.Call(r, f-1, args[:])
+		}
+		for k := u32(0); k < 400; k++ {
+			node := g.Loop(r, none[:0], none[:0], highmir.TNone)
+			_ = g.NewBuf(g.Then(node), arg, 1)
+			g.Break(g.Then(node), 0)
+		}
+		g.Ret(r, arg)
+	}
+	if !highmir.Validate(&g, &chk) || !an.Run(&g, 2, Budget) { t.Error("run") }
+	ends(t, 2, highverify.Unknown, highverify.WhyTooLarge, "full loop table")
+	if an.Funcs[2].Mem.Status != highverify.Unknown || an.Funcs[2].Mem.Why != highverify.WhyTooLarge || an.Funcs[2].Mem.Peak[B] != highverify.Endless { t.Error("no bound from missing loop results") }
+}

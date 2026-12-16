@@ -1,0 +1,364 @@
+// Relational analyses of High-MIR (`highverify/relations.fc`), stage A4.1.
+//
+// The rules are a High-MIR program: one Datalog node that the High-MIR interpreter runs. This
+// file only extracts facts and answers questions about the result.
+//
+// Objects are numbered: 0 stands for all memory outside the analysis, then come the
+// allocation nodes, the functions and the global cells. One number stands for all objects
+// that its node creates, so every answer is "may". A missing tuple excludes a possibility
+// only if the analysis is complete. Otherwise each May function answers true.
+//
+// The scope is an execution that starts with a call of `root` from outside. Outside code may
+// pass any reference or function to root, and every unknown function may call back into
+// functions whose value it got, keep its arguments and change all memory that it can reach.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	MaxRelFacts usize = 32768
+	MaxObjects  usize = 2048
+
+	// Facts; the numbers are the inputs of the program below.
+	FAlloc  u8 = 0  // (value, object)
+	FAssign u8 = 1  // (to, from)
+	FLoad   u8 = 2  // (to, reference, field)
+	FStore  u8 = 3  // (reference, field, from)
+	FSite   u8 = 4  // (call, caller)
+	FCall   u8 = 5  // (call, callee)
+	FCallI  u8 = 6  // (call, function value)
+	FArg    u8 = 7  // (call, index, value)
+	FParam  u8 = 8  // (function, index, value)
+	FRes    u8 = 9  // (call, value)
+	FRet    u8 = 10 // (function, value)
+	FGStore u8 = 11 // (cell object, value)
+	FGLoad  u8 = 12 // (value, cell object)
+	FFunc   u8 = 13 // (object, function)
+	FactKinds u32 = 14
+
+	// Derived relations, as relation numbers of the node
+	RPointsTo u32 = 14 // (value, object)
+	RHeap     u32 = 15 // (object, field, object); field 64 = any
+	RTarget   u32 = 16 // (call, function); AnyFunc = a function outside the graph
+	ROutside  u32 = 17 // (object) that unknown code can reach
+	RReach    u32 = 18 // (object, object) over one or more fields
+	RCalls    u32 = 19 // (function, function) over one or more calls
+	RReturned u32 = 20 // (function, object) reachable from its result
+
+	AnyFunc u32 = 65535
+
+	ObjUnknown u8 = 0
+	ObjSite    u8 = 1
+	ObjFunc    u8 = 2
+	ObjCell    u8 = 3
+
+	RulesText = "func @relations(%0: rel(2), %1: rel(2), %2: rel(3), %3: rel(3), %4: rel(2), %5: rel(2), %6: rel(2), %7: rel(3), %8: rel(3), %9: rel(2), %10: rel(2), %11: rel(2), %12: rel(2), %13: rel(2)) -> rel(2) {\n" +
+		"  %14: rel(2) = datalog (%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13) derive (2, 3, 2, 1, 2, 2, 2) out 0 {\n" +
+		// PointsTo
+		"    d0(v0, v1) :- i0(v0, v1)\n" +
+		"    d0(v0, v1) :- i1(v0, v2), d0(v2, v1)\n" +
+		"    d0(v0, v1) :- i2(v0, v2, v3), d0(v2, v4), d1(v4, v3, v1)\n" +
+		"    d0(v0, v1) :- i2(v0, v2, _), d0(v2, v4), d1(v4, 64, v1)\n" +
+		"    d1(v0, v1, v2) :- i3(v3, v1, v4), d0(v3, v0), d0(v4, v2)\n" +
+		"    d1(0, 64, 0)\n" +
+		// Global cells; their first content is unknown.
+		"    d1(v0, 0, v1) :- i11(v0, v2), d0(v2, v1)\n" +
+		"    d0(v0, v1) :- i12(v0, v2), d1(v2, 0, v1)\n" +
+		"    d0(v0, 0) :- i12(v0, _)\n" +
+		// Calls
+		"    d2(v0, v1) :- i5(v0, v1)\n" +
+		"    d2(v0, v1) :- i6(v0, v2), d0(v2, v3), i13(v3, v1)\n" +
+		"    d2(v0, 65535) :- i6(v0, v2), d0(v2, 0)\n" +
+		"    d0(v0, v1) :- d2(v2, v3), i7(v2, v4, v5), i8(v3, v4, v0), d0(v5, v1)\n" +
+		"    d0(v0, v1) :- d2(v2, v3), i9(v2, v0), i10(v3, v4), d0(v4, v1)\n" +
+		// Unknown code
+		"    d0(v0, 0) :- d2(v1, 65535), i9(v1, v0)\n" +
+		"    d3(0) :- d2(_, 65535)\n" +
+		"    d3(v0) :- d2(v1, 65535), i7(v1, _, v2), d0(v2, v0)\n" +
+		"    d3(v0) :- d2(_, 65535), i11(_, v1), d0(v1, v0)\n" +
+		"    d3(v0) :- d3(v1), d1(v1, _, v0)\n" +
+		"    d1(v0, 64, v1) :- d3(v0), d3(v1)\n" +
+		"    d0(v0, v1) :- i12(v0, _), d3(v1)\n" +
+		"    d0(v0, v1) :- d3(v2), i13(v2, v3), i8(v3, _, v0), d3(v1)\n" +
+		"    d3(v0) :- d3(v1), i13(v1, v2), i10(v2, v3), d0(v3, v0)\n" +
+		// Reachability
+		"    d4(v0, v1) :- d1(v0, _, v1)\n" +
+		"    d4(v0, v1) :- d4(v0, v2), d1(v2, _, v1)\n" +
+		"    d5(v0, v1) :- i4(v2, v0), d2(v2, v1)\n" +
+		"    d5(v0, v1) :- d5(v0, v2), i4(v3, v2), d2(v3, v1)\n" +
+		"    d6(v0, v1) :- i10(v0, v2), d0(v2, v1)\n" +
+		"    d6(v0, v1) :- d6(v0, v2), d1(v2, _, v1)\n" +
+		"  }\n  ret %14\n}\n"
+)
+
+type RelFact struct {
+	Kind u8
+	A    u32
+	B    u32
+	C    u32
+}
+
+type Relate struct {
+	Rules    highmir.Graph
+	In       highmir.Interp
+	parser   highmir.Parser
+	chk      highmir.Check
+	loaded   bool
+	node     u32
+
+	Facts    [MaxRelFacts]RelFact
+	FactCnt  usize
+	Complete bool // false: nothing can be excluded
+
+	ObjKind  [MaxObjects]u8
+	ObjOf    [MaxObjects]u32 // node, function or cell
+	ObjFn    [MaxObjects]u32 // function of an allocation node
+	ObjCount u32
+	nodeObj  [highmir.MaxNodes]u32
+	cellObj  [highmir.MaxGlobals]u32
+	mark     [highmir.MaxTuples]bool
+}
+
+func (r *Relate) Clear() {
+	r.FactCnt = 0
+	r.Complete = true
+	r.ObjCount = 1
+	r.ObjKind[0] = ObjUnknown
+}
+
+func (r *Relate) Fact(kind u8, a u32, b u32, c u32) {
+	if r.FactCnt >= MaxRelFacts { r.Complete = false; return }
+	r.Facts[r.FactCnt] = RelFact{Kind: kind, A: a, B: b, C: c}
+	r.FactCnt++
+}
+
+func (r *Relate) NewObject(kind u8, of u32, f u32) u32 {
+	if usize(r.ObjCount) >= MaxObjects { r.Complete = false; return 0 }
+	r.ObjKind[r.ObjCount] = kind
+	r.ObjOf[r.ObjCount] = of
+	r.ObjFn[r.ObjCount] = f
+	r.ObjCount++
+	return r.ObjCount - 1
+}
+
+// Solve runs the rules on the collected facts. A full table leaves Complete false.
+func (r *Relate) Solve() bool {
+	if !r.loaded {
+		if !highmir.Parse(const []byte(RulesText), &r.Rules, &r.parser) || !highmir.Validate(&r.Rules, &r.chk) { r.Complete = false; return false }
+		r.node = r.Rules.Regions[r.Rules.Body(0)].First
+		r.loaded = true
+	}
+	if !r.Complete { return false }
+	r.In.Rel.Clear()
+	var args [FactKinds]u64
+	for k := u32(0); k < FactKinds; k++ {
+		ty := r.Rules.TypeOf(r.Rules.Param(0, k))
+		h, ok := r.In.Rel.New(r.Rules.Types[ty].Len)
+		args[k] = u64(h)
+		for i := usize(0); i < r.FactCnt && ok; i++ {
+			x := r.Facts[i]
+			if u32(x.Kind) == k { ok = r.In.Rel.Add(x.A, x.B, x.C, 0) }
+		}
+		if !ok { r.Complete = false; return false }
+	}
+	r.Complete = r.In.Run(&r.Rules, 0, args[:], 1000).Status == highmir.RunOk
+	return r.Complete
+}
+
+// pointer reports whether a value of this type can refer to an object or a function.
+func pointer(g const *highmir.Graph, v u32) bool {
+	k := g.KindOf(g.TypeOf(v))
+	return k == highmir.TKRef || k == highmir.TKFn
+}
+
+func (r *Relate) assign(g const *highmir.Graph, to u32, from u32) {
+	if to != 0 && from != 0 && pointer(g, to) { r.Fact(FAssign, to, from, 0) }
+}
+
+func (r *Relate) cell(k u32) u32 {
+	if r.cellObj[k] == 0 { r.cellObj[k] = r.NewObject(ObjCell, k, 0) }
+	return r.cellObj[k]
+}
+
+func (r *Relate) extract(g const *highmir.Graph, f u32, reg u32, ifDst u32, loop u32, depth u32) decreases(depth) {
+	if depth == 0 { r.Complete = false; return }
+	id := g.Regions[reg].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		op := n.Op
+		if op == highmir.NYield { r.assign(g, ifDst, n.A) } else if op == highmir.NRet {
+			if pointer(g, n.A) { r.Fact(FRet, f, n.A, 0) }
+		} else if op == highmir.NBreak { r.assign(g, g.Nodes[loop].Dst, n.A) } else if op == highmir.NNext {
+			l := g.Nodes[loop]
+			for k := u32(0); k < n.ArgCount; k++ { r.assign(g, g.Args[l.ArgStart+l.ArgCount+k], g.Args[n.ArgStart+k]) }
+		} else if op == highmir.NIf {
+			r.extract(g, f, n.Then, n.Dst, loop, depth-1)
+			r.extract(g, f, n.Else, n.Dst, loop, depth-1)
+		} else if op == highmir.NLoop {
+			for k := u32(0); k < n.ArgCount; k++ { r.assign(g, g.Args[n.ArgStart+n.ArgCount+k], g.Args[n.ArgStart+k]) }
+			r.extract(g, f, n.Then, 0, id, depth-1)
+		} else if op == highmir.NNewBuf || op == highmir.NNewObj {
+			r.nodeObj[id] = r.NewObject(ObjSite, id, f)
+			r.Fact(FAlloc, n.Dst, r.nodeObj[id], 0)
+		} else if op == highmir.NSlice { r.assign(g, n.Dst, n.A) } else if op == highmir.NLoad {
+			r.Fact(FLoad, n.Dst, n.A, n.Imm)
+		} else if op == highmir.NStore { r.Fact(FStore, n.A, n.Imm, n.B) } else if op == highmir.NGlobalLoad {
+			r.Fact(FGLoad, n.Dst, r.cell(n.Imm), 0)
+		} else if op == highmir.NGlobalStore { r.Fact(FGStore, r.cell(n.Imm), n.A, 0) } else if op == highmir.NFuncRef {
+			// Function objects are numbered before the bodies.
+			r.Fact(FAlloc, n.Dst, n.Callee+1, 0)
+		} else if op == highmir.NCall || op == highmir.NCallInd {
+			r.Fact(FSite, id, f, 0)
+			if op == highmir.NCall { r.Fact(FCall, id, n.Callee, 0) } else { r.Fact(FCallI, id, n.A, 0) }
+			for k := u32(0); k < n.ArgCount; k++ {
+				if pointer(g, g.Args[n.ArgStart+k]) { r.Fact(FArg, id, k, g.Args[n.ArgStart+k]) }
+			}
+			if pointer(g, n.Dst) { r.Fact(FRes, id, n.Dst, 0) }
+		}
+		id = n.Next
+	}
+}
+
+// Extract collects the facts of a validated graph for executions that start at `root`.
+func (r *Relate) Extract(g const *highmir.Graph, root u32) {
+	r.Clear()
+	for i := u32(0); i < g.NodeCount; i++ { r.nodeObj[i] = 0 }
+	for i := u32(0); i < highmir.MaxGlobals; i++ { r.cellObj[i] = 0 }
+	for f := u32(0); f < g.FuncCount; f++ {
+		o := r.NewObject(ObjFunc, f, f)
+		r.Fact(FFunc, o, f, 0)
+		for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
+			v := g.Param(f, k)
+			if !pointer(g, v) { continue }
+			r.Fact(FParam, f, k, v)
+			if f == root { r.Fact(FAlloc, v, 0, 0) }
+		}
+	}
+	for f := u32(0); f < g.FuncCount; f++ { r.extract(g, f, g.Funcs[f].Body, 0, 0, highmir.MaxDepth) }
+}
+
+// Analyze extracts and solves.
+func (r *Relate) Analyze(g const *highmir.Graph, root u32) bool {
+	r.Extract(g, root)
+	return r.Solve()
+}
+
+// May answers whether a tuple can be true.
+func (r const *Relate) May(rel u32, a u32, b u32, c u32) bool {
+	if !r.Complete { return true }
+	_, ok := r.In.Rel.Why(rel, a, b, c, 0)
+	return ok
+}
+
+func (r const *Relate) PointsTo(v u32, o u32) bool { return r.May(RPointsTo, v, o, 0) }
+
+// ObjectOf returns the object of an allocation node, 0 = none.
+func (r const *Relate) ObjectOf(node u32) u32 { return r.nodeObj[node] }
+
+// Escape of an object, by receiver. The receivers need different lifetimes.
+func (r const *Relate) EscapesToResult(f u32, o u32) bool { return r.May(RReturned, f, o, 0) }
+
+func (r const *Relate) EscapesToGlobal(o u32) bool {
+	if !r.Complete { return true }
+	for k := u32(0); k < highmir.MaxGlobals; k++ {
+		if r.cellObj[k] != 0 && r.May(RReach, r.cellObj[k], o, 0) { return true }
+	}
+	return false
+}
+
+// EscapesToUnknown: memory of the caller of root, or an unknown function, can hold `o`.
+func (r const *Relate) EscapesToUnknown(o u32) bool { return r.May(RReach, 0, o, 0) || r.May(ROutside, o, 0, 0) }
+
+// InCycle: fields may lead from an object of `o` back to an object of `o`. Counting
+// references alone may then never free it.
+func (r const *Relate) InCycle(o u32) bool { return r.May(RReach, o, o, 0) }
+
+func (r const *Relate) MayCall(f u32, h u32) bool { return r.May(RCalls, f, h, 0) }
+
+// CallsUnknown: code outside the graph can run during `f`. It can also call `f` again.
+func (r const *Relate) CallsUnknown(f u32) bool { return r.May(RCalls, f, AnyFunc, 0) }
+
+func (r const *Relate) Recursive(f u32) bool { return r.May(RCalls, f, f, 0) || r.CallsUnknown(f) }
+
+// SameGroup: f and h belong to one strongly connected component of the call graph.
+func (r const *Relate) SameGroup(f u32, h u32) bool { return f == h || (r.May(RCalls, f, h, 0) && r.May(RCalls, h, f, 0)) }
+
+func relName(rel u32) string {
+	if rel == RPointsTo { return "points_to" }
+	if rel == RHeap { return "heap" }
+	if rel == RTarget { return "target" }
+	if rel == ROutside { return "outside" }
+	if rel == RReach { return "reach" }
+	if rel == RCalls { return "calls" }
+	if rel == RReturned { return "returned" }
+	if rel == u32(FAlloc) { return "Alloc" }
+	if rel == u32(FAssign) { return "Assign" }
+	if rel == u32(FLoad) { return "Load" }
+	if rel == u32(FStore) { return "Store" }
+	if rel == u32(FSite) { return "CallSite" }
+	if rel == u32(FCall) { return "Call" }
+	if rel == u32(FCallI) { return "CallIndirect" }
+	if rel == u32(FArg) { return "Arg" }
+	if rel == u32(FParam) { return "Param" }
+	if rel == u32(FRes) { return "Result" }
+	if rel == u32(FRet) { return "Ret" }
+	if rel == u32(FGStore) { return "GlobalStore" }
+	if rel == u32(FGLoad) { return "GlobalLoad" }
+	return "Function"
+}
+
+func columns(rel u32) u32 {
+	if rel == RHeap || rel == u32(FLoad) || rel == u32(FStore) || rel == u32(FArg) || rel == u32(FParam) { return 3 }
+	if rel == ROutside { return 1 }
+	return 2
+}
+
+// Explain writes the derivation of a tuple, premises first, and checks each step again. One
+// line is `#n relation(columns) rule r: #premise ...` or `#n Fact(columns)`. It returns 0
+// when the tuple does not exist, a step is wrong, or the text does not fit.
+func (r *Relate) Explain(rel u32, a u32, b u32, c u32, out []byte) usize {
+	if !r.Complete { return 0 }
+	top, found := r.In.Rel.Why(rel, a, b, c, 0)
+	if !found { return 0 }
+	for i := u32(0); i <= top; i++ { r.mark[i] = false }
+	r.mark[top] = true
+	for i := top + 1; i > 0; i-- {
+		if !r.mark[i-1] { continue }
+		if !r.In.Rel.Justified(&r.Rules, &r.Rules.Nodes[r.node], i-1) { return 0 }
+		for k := u32(0); k < 7; k++ {
+			_, _, p := r.In.Rel.Step(i-1, k)
+			if p < i-1 { r.mark[p] = true }
+		}
+	}
+	pos := usize(0)
+	for i := u32(0); i <= top; i++ {
+		if !r.mark[i] { continue }
+		if pos+160 > len(out) { return 0 }
+		kind, rule, _ := r.In.Rel.Step(i, 0)
+		ir.BufAppendStr(out, &pos, "#")
+		ir.BufAppendU64(out, &pos, u64(i))
+		ir.BufAppendStr(out, &pos, " ")
+		ir.BufAppendStr(out, &pos, relName(kind))
+		for k := u32(0); k < columns(kind); k++ {
+			if k == 0 { ir.BufAppendStr(out, &pos, "(") } else { ir.BufAppendStr(out, &pos, ", ") }
+			ir.BufAppendU64(out, &pos, u64(r.In.Rel.Column(i, k)))
+		}
+		ir.BufAppendStr(out, &pos, ")")
+		if rule != highmir.NoRule {
+			ir.BufAppendStr(out, &pos, " rule ")
+			ir.BufAppendU64(out, &pos, u64(rule))
+			ir.BufAppendStr(out, &pos, ":")
+			for k := u32(0); k < 7; k++ {
+				_, _, p := r.In.Rel.Step(i, k)
+				if p == highmir.NoRule { break }
+				ir.BufAppendStr(out, &pos, " #")
+				ir.BufAppendU64(out, &pos, u64(p))
+			}
+		}
+		ir.BufAppendStr(out, &pos, "\n")
+	}
+	return pos
+}

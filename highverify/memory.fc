@@ -1,0 +1,624 @@
+// Memory that is live at the same time (`highverify/memory.fc`), stage A4.3.
+//
+// An object is live until its last use, or until the end if the result, a global cell or
+// memory of the caller can reach it. The payload counts: bytes of buffers and 8 bytes for
+// each field. Headers, alignment and local arrays are not included.
+//
+// Live objects of one allocation node: each needs a live reference. So there are not more of
+// them than live values that may point to the node. Values that are surely the same object (a
+// buffer and its slices) count once. A value from outside a loop that the loop uses is live
+// in the whole loop; a carried value is live from the start of the body to its last use. This
+// gives 1 for a buffer that is used in one iteration, and 2 if the next iteration
+// still has the previous buffer. If a field or a global cell may hold an object, then all
+// objects that the node can create count as live.
+//
+// A call counts with two numbers of its callee: the peak during the call, and the memory that
+// stays after it. In a recursive group these numbers depend on themselves. With level j of a
+// call (1 = no more recursive calls) the clauses are
+//   Peak(j) >= own + groups * Ret(j-1) + (Peak(j-1) at a recursive call)
+//   Ret(j)  >= own + groups * Ret(j-1)
+// The candidate is Peak(j) = p*j, Ret(j) = r*j. BoundHolds checks every clause for every level
+// with exact numbers; a candidate that fails is not used.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+)
+
+const (
+	Endless u64 = 0xFFFFFFFFFFFFFFFF // no bound
+
+	maxItems    usize = 256 // allocations and calls of one function
+	maxPointers usize = 2048
+	setWords    usize = MaxObjects / 64
+	maxClauses  usize = 1024
+
+	Bytes usize = 0
+	Slots usize = 1 // number of objects
+)
+
+// Memory of one call from outside the recursive group. Index Bytes or Slots.
+type Memory struct {
+	Status    u8 // Proven: Peak and Retained are upper bounds; Disproved: a size overflows
+	Why       u8
+	Node      u32
+	Peak      [2]u64
+	Retained  [2]u64
+	Requested [2]u64 // also the size of an arena without reset; Endless = no bound
+}
+
+type objSet struct { W [setWords]u64 }
+
+func (s *objSet) add(o u32) { s.W[o>>6] |= u64(1) << u64(o&63) }
+func (s const *objSet) has(o u32) bool { return (s.W[o>>6] & (u64(1) << u64(o&63))) != 0 }
+
+func (s const *objSet) meets(t const *objSet) bool {
+	for i := usize(0); i < setWords; i++ { if (s.W[i] & t.W[i]) != 0 { return true } }
+	return false
+}
+
+// item is an allocation node or a call.
+type item struct {
+	node  u32
+	dst   u32
+	pos   u32
+	start u32 // objects that memory holds can be live from here
+	loop  u32 // outermost loop node, 0 = none
+	exec  u64 // executions in one call of the function
+	call  bool
+	rec   bool // a target is in the group of the function
+	held  bool // memory may hold an object of an earlier execution
+	size  [2]u64 // of an allocation, or Retained of the targets outside the group
+	peak  [2]u64 // of the targets outside the group
+	req   [2]u64
+	set   objSet
+}
+
+// clause: own + groups * Ret(j-1) + (Peak(j-1) if into) <= Peak(j), or <= Ret(j) if ret.
+type clause struct {
+	own    [2]u64
+	groups u64
+	into   bool
+	ret    bool
+}
+
+type cost struct {
+	ok  bool
+	sum [3]u64 // bytes, objects, recursive calls
+}
+
+// costs of a region by its end.
+type costs struct {
+	yield cost
+	next  cost
+	brk   cost
+	ret   cost
+	all   cost // at any point: a trap can end the program there
+}
+
+type memWork struct {
+	done     [highmir.MaxFuncs]bool
+	keep     [highmir.MaxFuncs]objSet // objects that stay after a call
+	items    [maxItems]item
+	itemCnt  usize
+	itemOf   [highmir.MaxNodes]u32 // item+1
+	pos      [highmir.MaxNodes]u32
+	endPos   [highmir.MaxNodes]u32
+	loopOf   [highmir.MaxNodes]u32
+	order    [highmir.MaxNodes]u32
+	orderCnt u32
+	clock    u32
+	def      [highmir.MaxValues]u32
+	end      [highmir.MaxValues]u32
+	same     [highmir.MaxValues]u32 // the first value that is surely the same object
+	stamp    [highmir.MaxValues]u32
+	stampNow u32
+	vals     [maxPointers]u32
+	pts      [maxPointers]objSet
+	valCnt   usize
+	clauses  [maxClauses]clause
+	clauseCnt usize
+	own      [3]u64 // largest requested bytes, objects and recursive calls of one activation
+	why      u8
+	whyNode  u32
+	bad      bool // a size overflow was confirmed
+	full     bool
+	Sites    [MaxObjects]SiteInfo // by object number
+}
+
+// SiteInfo describes one allocation node.
+type SiteInfo struct {
+	Known bool
+	Bytes u64 // largest size of one object
+	Exec  u64 // executions in one call of its function
+	Live  u64 // objects that are live at the same time in one call of its function
+	Reuse bool // when the node runs again, the object of the last execution is dead
+}
+
+func plus(a u64, b u64) u64 {
+	if a > Endless-b { return Endless }
+	return a + b
+}
+
+func times(a u64, b u64) u64 {
+	if a == 0 || b == 0 { return 0 }
+	if a > Endless/b { return Endless }
+	return a * b
+}
+
+func least(a u64, b u64) u64 {
+	if a < b { return a }
+	return b
+}
+
+func most(a u64, b u64) u64 {
+	if a > b { return a }
+	return b
+}
+
+func (w *memWork) tick() u32 { w.clock++; return w.clock }
+
+func (w *memWork) place(g const *highmir.Graph, r u32, loop u32, depth u32) decreases(depth) {
+	if depth == 0 { w.full = true; return }
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		w.pos[id] = w.tick()
+		w.endPos[id] = w.pos[id]
+		w.loopOf[id] = loop
+		w.itemOf[id] = 0
+		if usize(w.orderCnt) < highmir.MaxNodes { w.order[w.orderCnt] = id; w.orderCnt++ }
+		if n.Op == highmir.NIf {
+			w.place(g, n.Then, loop, depth-1)
+			w.place(g, n.Else, loop, depth-1)
+			w.endPos[id] = w.tick()
+		} else if n.Op == highmir.NLoop {
+			w.place(g, n.Then, id, depth-1)
+			w.endPos[id] = w.tick()
+			for k := u32(0); k < n.ArgCount; k++ {
+				v := g.Args[n.ArgStart+n.ArgCount+k]
+				w.def[v] = w.pos[id]
+				w.end[v] = w.pos[id]
+				w.same[v] = v
+			}
+		}
+		if n.Dst != 0 {
+			w.def[n.Dst] = w.endPos[id]
+			w.end[n.Dst] = w.endPos[id]
+			w.same[n.Dst] = n.Dst
+			if n.Op == highmir.NSlice { w.same[n.Dst] = w.same[n.A] }
+		}
+		id = n.Next
+	}
+}
+
+// use extends the life of `v` to node `id`. A value from outside a loop that is used in it
+// must live to the end of the loop.
+func (w *memWork) use(v u32, id u32) {
+	if v == 0 { return }
+	if w.pos[id] > w.end[v] { w.end[v] = w.pos[id] }
+	l := w.loopOf[id]
+	for step := u32(0); step < highmir.MaxDepth && l != 0; step++ {
+		if w.def[v] < w.pos[l] && w.endPos[l] > w.end[v] { w.end[v] = w.endPos[l] }
+		l = w.loopOf[l]
+	}
+}
+
+// layout computes positions, lifetimes and points-to sets of `f`.
+func (x *Analysis) layout(g const *highmir.Graph, f u32) {
+	w := &x.mem
+	w.clock = 0
+	w.orderCnt = 0
+	w.valCnt = 0
+	w.full = false
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
+		v := g.Param(f, k)
+		w.def[v] = 0
+		w.end[v] = 0
+		w.same[v] = v
+	}
+	w.place(g, g.Funcs[f].Body, 0, highmir.MaxDepth)
+	for i := u32(0); i < w.orderCnt; i++ {
+		id := w.order[i]
+		n := g.Nodes[id]
+		w.use(n.A, id)
+		w.use(n.B, id)
+		w.use(n.C, id)
+		for k := u32(0); k < n.ArgCount; k++ { w.use(g.Args[n.ArgStart+k], id) }
+	}
+	for v := u32(1); v < g.ValueCount; v++ {
+		if g.Values[v].Func != f || g.KindOf(g.TypeOf(v)) != highmir.TKRef { continue }
+		if w.valCnt >= maxPointers { w.full = true; return }
+		w.vals[w.valCnt] = v
+		w.stamp[v] = 0
+		var s objSet
+		for o := u32(1); o < x.Rel.ObjCount; o++ { if x.Rel.PointsTo(v, o) { s.add(o) } }
+		w.pts[w.valCnt] = s
+		w.valCnt++
+	}
+	w.stampNow = 0
+}
+
+func (x const *Analysis) inTree(h u32, f u32) bool { return h == f || x.Rel.MayCall(h, f) }
+
+// staying finds the objects of a call of `h`, with all calls inside it, that can be reached
+// after it.
+func (x *Analysis) staying(g const *highmir.Graph, h u32) {
+	var s objSet
+	for o := u32(1); o < x.Rel.ObjCount; o++ {
+		if x.Rel.ObjKind[o] != ObjSite || !x.inTree(h, x.Rel.ObjFn[o]) { continue }
+		out := x.Rel.EscapesToGlobal(o) || x.Rel.EscapesToUnknown(o) || x.Rel.EscapesToResult(h, o)
+		for k := u32(0); k < g.Funcs[h].ParamCount && !out; k++ {
+			v := g.Param(h, k)
+			if g.KindOf(g.TypeOf(v)) != highmir.TKRef { continue }
+			for q := u32(1); q < x.Rel.ObjCount && !out; q++ { out = x.Rel.PointsTo(v, q) && x.Rel.May(RReach, q, o, 0) }
+		}
+		if out { s.add(o) }
+	}
+	x.mem.keep[h] = s
+}
+
+// heldOutside: after a call of `h`, memory that is not part of the new objects may hold one of
+// them. Then objects of several calls can stay live through one reference.
+func (x *Analysis) heldOutside(g const *highmir.Graph, h u32) bool {
+	s := &x.mem.keep[h]
+	for i := u32(0); i < x.Rel.In.Rel.Tuples(); i++ {
+		rel, _, _ := x.Rel.In.Rel.Step(i, 0)
+		if rel == RHeap && s.has(x.Rel.In.Rel.Column(i, 2)) && !s.has(x.Rel.In.Rel.Column(i, 0)) { return true }
+	}
+	for o := u32(1); o < x.Rel.ObjCount; o++ {
+		if !s.has(o) { continue }
+		for k := u32(0); k < g.Funcs[h].ParamCount; k++ {
+			v := g.Param(h, k)
+			if g.KindOf(g.TypeOf(v)) == highmir.TKRef && x.Rel.PointsTo(v, o) { return true }
+		}
+		for i := usize(0); i < x.Rel.FactCnt; i++ {
+			q := x.Rel.Facts[i]
+			if q.Kind == FStore && !x.inTree(h, g.Values[q.C].Func) && x.Rel.PointsTo(q.C, o) { return true }
+		}
+	}
+	return false
+}
+
+func (x const *Analysis) inMemory(o u32) bool {
+	for i := u32(0); i < x.Rel.In.Rel.Tuples(); i++ {
+		rel, _, _ := x.Rel.In.Rel.Step(i, 0)
+		if rel == RHeap && x.Rel.In.Rel.Column(i, 2) == o { return true }
+	}
+	return false
+}
+
+func (w *memWork) blame(why u8, node u32) {
+	if w.why == WhyNone { w.why = why; w.whyNode = node }
+}
+
+// collect fills the items of `f`. The obligations of `f` are generated.
+func (x *Analysis) collect(g const *highmir.Graph, f u32) {
+	w := &x.mem
+	vc := &x.W.vc
+	w.itemCnt = 0
+	for i := u32(0); i < vc.PointCount; i++ {
+		p := vc.Points[i]
+		n := g.Nodes[p.Node]
+		if w.itemCnt >= maxItems { w.full = true; return }
+		it := item{node: p.Node, dst: n.Dst, pos: w.pos[p.Node], start: w.pos[p.Node], exec: 1, call: n.Op == highmir.NCall || n.Op == highmir.NCallInd}
+		if x.impossible(p.Facts) { it.exec = 0 }
+		l := p.Loop
+		for step := u32(0); step < highmir.MaxDepth && l != 0; step++ {
+			it.exec = times(it.exec, x.repeats(l, &x.Loops[x.Funcs[f].Loops+l-1], p.Facts))
+			it.loop = vc.Loops[l].Node
+			it.start = w.pos[it.loop]
+			l = vc.Loops[l].Parent
+		}
+		if !it.call {
+			o := x.Rel.ObjectOf(p.Node)
+			it.set.add(o)
+			it.held = x.inMemory(o)
+			it.size[Slots] = 1
+			if n.Op == highmir.NNewObj { it.size[Bytes] = u64(n.Imm) * highmir.FieldBytes } else {
+				it.size[Bytes] = u64(x.upper(p.Facts, p.Term)) * u64(n.Imm)
+				for k := u32(0); k < vc.ObCount; k++ {
+					ob := vc.Obs[k]
+					if ob.Kind != ObSize || ob.Node != p.Node { continue }
+					a := x.ask(ob.Facts, ob.Goal)
+					if a == askYes { continue }
+					w.blame(WhySize, p.Node)
+					var r Result
+					if a == askNo && x.W.confirm(g, f, k, &r) { w.bad = true }
+				}
+			}
+			it.req = it.size
+		} else {
+			for h := u32(0); h < g.FuncCount; h++ {
+				if !x.target(p.Node, h) { continue }
+				for q := usize(0); q < setWords; q++ { it.set.W[q] |= w.keep[h].W[q] }
+				if x.heldOutside(g, h) { it.held = true }
+				if x.Rel.SameGroup(f, h) { it.rec = true; continue }
+				m := &x.Funcs[h].Mem
+				if m.Status != Proven { w.blame(WhyCallee, p.Node) }
+				for d := usize(0); d < 2; d++ {
+					it.size[d] = most(it.size[d], m.Retained[d])
+					it.peak[d] = most(it.peak[d], m.Peak[d])
+					it.req[d] = most(it.req[d], m.Requested[d])
+				}
+			}
+			if x.target(p.Node, AnyFunc) { w.blame(WhyOutside, p.Node) }
+		}
+		w.items[w.itemCnt] = it
+		w.itemCnt++
+		w.itemOf[p.Node] = u32(w.itemCnt)
+	}
+}
+
+// alive bounds the executions of item `i` whose objects are live at position `p`. Value
+// `skip` does not exist yet.
+func (w *memWork) alive(i usize, p u32, skip u32) u64 {
+	it := &w.items[i]
+	if it.held {
+		if p >= it.start { return it.exec }
+		return 0
+	}
+	w.stampNow++
+	var n u64 = 0
+	for k := usize(0); k < w.valCnt; k++ {
+		v := w.vals[k]
+		if v == skip || p < w.def[v] || p > w.end[v] || !w.pts[k].meets(&it.set) { continue }
+		c := w.same[v]
+		if w.stamp[c] == w.stampNow { continue }
+		w.stamp[c] = w.stampNow
+		n++
+	}
+	return least(n, it.exec)
+}
+
+func (w *memWork) add(c clause) {
+	if w.clauseCnt >= maxClauses { w.full = true; return }
+	w.clauses[w.clauseCnt] = c
+	w.clauseCnt++
+}
+
+// clausesOf adds a clause for every point of `f` where memory can grow, and one for its end.
+func (x *Analysis) clausesOf(f u32) {
+	w := &x.mem
+	for q := usize(0); q < w.itemCnt; q++ {
+		at := w.items[q]
+		if at.exec == 0 { continue }
+		var c clause
+		var skip u32 = 0
+		// Ret <= Peak, so the state after a call needs no clause of its own.
+		if at.call { skip = at.dst }
+		for i := usize(0); i < w.itemCnt; i++ {
+			n := w.alive(i, at.pos, skip)
+			// During the call only the objects of earlier executions exist.
+			if i == q && at.call && at.exec != Endless { n = least(n, at.exec-1) }
+			if w.items[i].rec { c.groups = plus(c.groups, n) }
+			for d := usize(0); d < 2; d++ { c.own[d] = plus(c.own[d], times(n, w.items[i].size[d])) }
+			if !w.items[i].call {
+				s := &w.Sites[x.Rel.ObjectOf(w.items[i].node)]
+				s.Live = most(s.Live, n)
+				if i == q { s.Reuse = n <= 1 }
+			}
+		}
+		if !at.call {
+			w.add(c)
+			continue
+		}
+		if at.rec {
+			r := c
+			r.into = true
+			w.add(r)
+		}
+		for d := usize(0); d < 2; d++ { c.own[d] = plus(c.own[d], at.peak[d]) }
+		w.add(c)
+	}
+	r := clause{ret: true}
+	// The result refers to one object, so only the largest of the objects that nothing else
+	// holds can stay.
+	var best [2]u64
+	var last u64 = 0
+	for i := usize(0); i < w.itemCnt; i++ {
+		it := &w.items[i]
+		if !it.set.meets(&w.keep[f]) { continue }
+		if !it.held {
+			if it.exec == 0 { continue }
+			if it.rec { last = 1 }
+			for d := usize(0); d < 2; d++ { best[d] = most(best[d], it.size[d]) }
+			continue
+		}
+		n := it.exec
+		if it.rec { r.groups = plus(r.groups, n) }
+		for d := usize(0); d < 2; d++ { r.own[d] = plus(r.own[d], times(n, it.size[d])) }
+	}
+	r.groups = plus(r.groups, last)
+	for d := usize(0); d < 2; d++ { r.own[d] = plus(r.own[d], best[d]) }
+	w.add(r)
+}
+
+func worse(a cost, b cost) cost {
+	if !a.ok { return b }
+	if !b.ok { return a }
+	for i := usize(0); i < 3; i++ { a.sum[i] = most(a.sum[i], b.sum[i]) }
+	return a
+}
+
+// after adds the cost of what came before.
+func after(a const *cost, b cost) cost {
+	for i := usize(0); i < 3; i++ { b.sum[i] = plus(a.sum[i], b.sum[i]) }
+	return b
+}
+
+// again is the cost of `n` iterations that end with `next`, and then `last`.
+func again(n u64, next const *cost, last cost) cost {
+	if !last.ok { return last }
+	for i := usize(0); i < 3; i++ { last.sum[i] = plus(last.sum[i], times(n, next.sum[i])) }
+	return last
+}
+
+// costOf adds the requested memory on each path: a sum over a sequence, the largest branch
+// of `if`, and the bound of repetitions for a loop.
+func (x *Analysis) costOf(g const *highmir.Graph, r u32, depth u32) costs decreases(depth) {
+	w := &x.mem
+	var out costs
+	if depth == 0 { w.full = true; return out }
+	acc := cost{ok: true}
+	id := g.Regions[r].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := g.Nodes[id]
+		if k := w.itemOf[id]; k != 0 {
+			it := &w.items[k-1]
+			if it.exec > 0 {
+				acc.sum[0] = plus(acc.sum[0], it.req[0])
+				acc.sum[1] = plus(acc.sum[1], it.req[1])
+				if it.rec { acc.sum[2] = plus(acc.sum[2], 1) }
+			}
+		}
+		out.all = worse(out.all, acc)
+		if n.Op == highmir.NYield { out.yield = acc } else if n.Op == highmir.NNext { out.next = worse(out.next, acc) } else if n.Op == highmir.NBreak { out.brk = worse(out.brk, acc) } else if n.Op == highmir.NRet { out.ret = worse(out.ret, acc) } else if n.Op == highmir.NIf {
+			a := x.costOf(g, n.Then, depth-1)
+			b := x.costOf(g, n.Else, depth-1)
+			out.next = worse(out.next, after(&acc, worse(a.next, b.next)))
+			out.brk = worse(out.brk, after(&acc, worse(a.brk, b.brk)))
+			out.ret = worse(out.ret, after(&acc, worse(a.ret, b.ret)))
+			out.all = worse(out.all, after(&acc, worse(a.all, b.all)))
+			acc = after(&acc, worse(a.yield, b.yield))
+			if !acc.ok { return out }
+		} else if n.Op == highmir.NLoop {
+			c := x.costOf(g, n.Then, depth-1)
+			info := x.LoopOf(id)
+			times := Endless
+			if info.Status == Proven { times = u64(info.Backs) }
+			brk := again(times, &c.next, c.brk)
+			ret := again(times, &c.next, c.ret)
+			all := again(times, &c.next, c.all)
+			if w.loopOf[id] == 0 {
+				// The executions of each node inside are bounded too.
+				var sum [3]u64
+				for k := usize(0); k < w.itemCnt; k++ {
+					it := &w.items[k]
+					if it.loop != id { continue }
+					sum[0] = plus(sum[0], mul(it.exec, it.req[0]))
+					sum[1] = plus(sum[1], mul(it.exec, it.req[1]))
+					if it.rec { sum[2] = plus(sum[2], it.exec) }
+				}
+				for i := usize(0); i < 3; i++ {
+					brk.sum[i] = least(brk.sum[i], sum[i])
+					ret.sum[i] = least(ret.sum[i], sum[i])
+					all.sum[i] = least(all.sum[i], sum[i])
+				}
+			}
+			out.ret = worse(out.ret, after(&acc, ret))
+			out.all = worse(out.all, after(&acc, all))
+			acc = after(&acc, brk)
+			if !acc.ok { return out }
+		}
+		id = n.Next
+	}
+	return out
+}
+
+func mul(a u64, b u64) u64 { return times(a, b) }
+
+// BoundHolds checks the candidate Peak(j) = p*j and Ret(j) = r*j against every clause of the
+// group that was analysed last, for all levels up to `depth`.
+func (x const *Analysis) BoundHolds(d usize, depth u32, p u64, r u64) bool {
+	if d > 1 { return false }
+	for j := u64(1); j <= u64(depth) && j <= 256; j++ {
+		for i := usize(0); i < x.mem.clauseCnt && i < maxClauses; i++ {
+			c := &x.mem.clauses[i]
+			need := plus(c.own[d], times(c.groups, times(r, j-1)))
+			if c.into { need = plus(need, times(p, j-1)) }
+			have := times(p, j)
+			if c.ret { have = times(r, j) }
+			if need == Endless || need > have { return false }
+		}
+	}
+	return depth > 0 && depth <= 256
+}
+
+// solveGroup computes the memory of one recursive group, or of one function.
+func (x *Analysis) solveGroup(g const *highmir.Graph, f u32) {
+	var who [MaxGroup]u32
+	n, fits := x.group(g, f, &who)
+	w := &x.mem
+	w.clauseCnt = 0
+	w.why = WhyNone
+	w.whyNode = 0
+	w.bad = false
+	w.own = [3]u64{0, 0, 0}
+	var m Memory
+	if fits {
+		for i := usize(0); i < n; i++ { x.staying(g, who[i]) }
+		for i := usize(0); i < n; i++ {
+			h := who[i]
+			// Its loops or recursive calls are not all recorded.
+			if x.Funcs[h].Why == WhyTooLarge { fits = false; break }
+			x.layout(g, h)
+			if !x.W.vc.Generate(g, h) || w.full { fits = false; break }
+			x.collect(g, h)
+			for k := usize(0); k < w.itemCnt; k++ {
+				it := &w.items[k]
+				if !it.call { w.Sites[x.Rel.ObjectOf(it.node)] = SiteInfo{Known: true, Bytes: it.size[Bytes], Exec: it.exec, Reuse: true} }
+			}
+			x.clausesOf(h)
+			c := x.costOf(g, g.Funcs[h].Body, highmir.MaxDepth)
+			for k := usize(0); k < 3; k++ { w.own[k] = most(w.own[k], c.all.sum[k]) }
+			if w.full { fits = false; break }
+		}
+	}
+	depth := x.Funcs[f].Depth
+	m.Status = Unknown
+	m.Why = w.why
+	m.Node = w.whyNode
+	if !fits { m.Why = WhyTooLarge }
+	if depth == 0 { m.Why = WhyMeasure; m.Node = x.Funcs[f].Node }
+	if m.Why == WhyNone {
+		m.Status = Proven
+		for d := usize(0); d < 2; d++ {
+			var r u64 = 0
+			for i := usize(0); i < w.clauseCnt; i++ { if w.clauses[i].ret { r = most(r, w.clauses[i].own[d]) } }
+			var p u64 = r
+			for i := usize(0); i < w.clauseCnt; i++ {
+				c := &w.clauses[i]
+				if !c.ret { p = most(p, plus(c.own[d], times(c.groups, times(r, u64(depth)-1)))) }
+			}
+			if p == Endless || !x.BoundHolds(d, depth, p, r) { m.Status = Unknown; m.Why = WhyGrowth }
+			m.Peak[d] = times(p, u64(depth))
+			m.Retained[d] = times(r, u64(depth))
+			// One recursive call on a path gives a chain. With two calls the sum is not linear.
+			if w.own[2] > 1 && depth > 1 { m.Requested[d] = Endless } else { m.Requested[d] = times(w.own[d], u64(depth)) }
+		}
+	}
+	if w.bad { m.Status = Disproved; m.Why = WhySize; m.Node = w.whyNode }
+	if m.Status != Proven {
+		for d := usize(0); d < 2; d++ { m.Peak[d] = Endless; m.Retained[d] = Endless; m.Requested[d] = Endless }
+	}
+	if !fits { x.Funcs[f].Mem = m; w.done[f] = true; return }
+	for i := usize(0); i < n; i++ {
+		x.Funcs[who[i]].Mem = m
+		w.done[who[i]] = true
+	}
+}
+
+// memory runs solveGroup for all functions in scope, callees first.
+func (x *Analysis) memory(g const *highmir.Graph) {
+	for o := usize(0); o < MaxObjects; o++ { x.mem.Sites[o] = SiteInfo{} }
+	if !x.Rel.Complete {
+		for f := u32(0); f < g.FuncCount; f++ { x.Funcs[f].Mem = Memory{Status: Unknown, Why: WhyRelations, Peak: [2]u64{Endless, Endless}, Retained: [2]u64{Endless, Endless}, Requested: [2]u64{Endless, Endless}} }
+		return
+	}
+	for round := u32(0); round < g.FuncCount; round++ {
+		changed := false
+		for f := u32(0); f < g.FuncCount; f++ {
+			if x.mem.done[f] || !x.Funcs[f].InScope { continue }
+			ready := true
+			for h := u32(0); h < g.FuncCount && ready; h++ { ready = x.mem.done[h] || !x.Rel.MayCall(f, h) || x.Rel.SameGroup(f, h) }
+			if !ready { continue }
+			x.solveGroup(g, f)
+			changed = true
+		}
+		if !changed { return }
+	}
+}
+
+// Site returns the numbers of one allocation node.
+func (x const *Analysis) Site(node u32) SiteInfo { return x.mem.Sites[x.Rel.ObjectOf(node)] }
