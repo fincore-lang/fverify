@@ -8,6 +8,7 @@ test:
 	$(FINC) test -v ./verify
 	$(FINC) test -v ./highverify
 	$(FINC) test -v ./highverify/words
+	$(FINC) test -v ./highverify/plans
 
 # The common test with SQLite and RV64 code is a separate module.
 test-host:

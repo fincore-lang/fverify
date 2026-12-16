@@ -1,0 +1,125 @@
+package plans_test with Globals
+
+// Step 5 of the memory model: the programs with buffers of A4 to A7 with a plan for every place,
+// with words of 32 and 64 bits. Each plan is lowered and compared with the interpreter.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/objects"
+	"github.com/fincore-lang/fmir/highmir/samples"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var g highmir.Graph
+var p highmir.Parser
+var chk highmir.Check
+var it highmir.Interp
+var an highverify.Analysis
+var pn highverify.Planner
+var plan highmir.Plan
+var m ir.Module
+var lw highmir.Lowering
+var ssa ir.SSAWork
+var vm eval.VM
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
+
+const Budget u32 = 20000
+
+func analyse(t *testing.T, code string, root string, budget u32) u32 {
+	if !highmir.Parse(const []byte(code), &g, &p) { t.Error(string(p.Message())); t.Error(code); return 0 }
+	if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); t.Error(code); return 0 }
+	f, ok := g.FindFunc(const []byte(root))
+	if !ok || !an.Run(&g, word, f, budget) { t.Error("run") }
+	return f
+}
+
+func target() highverify.Target { return highverify.DefaultTarget() }
+
+func planned(t *testing.T, code string, root string, tg highverify.Target) bool {
+	f := analyse(t, code, root, Budget)
+	if !pn.Choose(&g, &an, f, &tg) { return false }
+	return lowered(t, &tg)
+}
+
+func lowered(t *testing.T, tg const *highverify.Target) bool {
+	if !pn.Write(&g, &an, tg, &plan) { t.Error("write"); return false }
+	if !highmir.LowerPlanned(&g, word, &plan, &m, &lw, "planned") { t.Error(lw.Error); return false }
+	vr, sr := ir.ValidateModuleStrict(&m, &ssa)
+	if !vr.OK || !sr.OK { t.Error("the Low-MIR of a plan must be strict"); }
+	return vr.OK && sr.OK
+}
+
+func poolWord(pool u32, k u32) u64 {
+	var v u64 = 0
+	at := vm.GlobAddrs[lw.Pools()] + pool + k*8
+	for i := u32(0); i < 8; i++ { v |= u64(vm.Mem[at+i]) << u64(i*8) }
+	return v
+}
+
+func same(t *testing.T, f u32, a u64, b u64) bool {
+	args := [2]u64{a, b}
+	low := [2]i64{i64(a), i64(b)}
+	n := g.Funcs[f].ParamCount
+	if n < 2 && g.IsAggregate(g.Funcs[f].Result) { low[n] = 8192 } // free memory of the machine for the result
+	h := it.Run(&g, word, f, args[:n], 200000)
+	if h.Status == highmir.RunLimit { return true }
+	words := n
+	if n < 2 && g.IsAggregate(g.Funcs[f].Result) { words++ }
+	l := vm.Run(&m, f, low[:words], 20000000)
+	ok := false
+	if h.Status == highmir.RunTrap { ok = l.Trap && l.TrapCode == 3 } else if g.IsPtr(g.Funcs[f].Result) { ok = l.OK && (l.IntVal == 0) == (h.Value == 0) } else if g.IsAggregate(g.Funcs[f].Result) { ok = l.OK } else { ok = l.OK && u64(l.IntVal) == h.Value }
+	if !ok { t.Error("the planned code differs from High-MIR"); return false }
+	if h.Status != highmir.RunOk { return true }
+	// Every pool slot that nothing can reach is free again.
+	var used u64 = 0
+	for i := u32(0); i < plan.SiteCnt; i++ {
+		s := plan.Sites[i]
+		if s.Place != highmir.PlaceUnique && s.Place != highmir.PlaceRC { continue }
+		used += poolWord(s.Pool, 2)
+		if poolWord(s.Pool, 3) > u64(s.Slots) { t.Error("more slots than planned"); return false }
+	}
+	var stays u64 = 0
+	for o := u32(0); o < it.Objects(); o++ {
+		node, kept := it.Object(&g, o, g.Funcs[f].Result)
+		p := plan.SiteOf(node).Place
+		if kept && (p == highmir.PlaceUnique || p == highmir.PlaceRC) { stays++ }
+	}
+	if used != stays { t.Error("a slot was not returned"); return false }
+	return true
+}
+
+func prefer(place u8) highverify.Target {
+	tg := target()
+	for i := usize(1); i < 7; i++ { tg.Cost[i] = 1000 }
+	tg.Cost[place] = 1
+	return tg
+}
+
+var wider [32768]byte
+
+// The programs with buffers of A4 to A7: elements of 8 to 64 bits, both words, and every place.
+func TestBuffersWithEveryIntegerAndPlace(t *testing.T) {
+	types := [5]u32{highmir.TU8, highmir.TU16, highmir.TU32, highmir.TU64, highmir.TUsize}
+	var plans u32 = 0
+	for i := u32(0); i < objects.Buffers; i++ {
+		code, top := objects.Buffer(i)
+		for q := usize(0); q < 5; q++ {
+			for bits := u32(32); bits <= 64; bits = bits * 2 {
+				word = highmir.Words(bits)
+				n, ok := samples.Widen(const []byte(code), types[q], wider[:])
+				if !ok { t.Error(code); return }
+				for place := highmir.PlaceFrame; place <= highmir.PlaceRC; place++ {
+					if !planned(t, string(wider[:n]), "f", prefer(place)) { continue }
+					plans++
+					f, _ := g.FindFunc(const []byte("f"))
+					for a := u64(0); a <= top+1; a += 1 + top/6 { if !same(t, f, a, 0) { word = highmir.Words(64); return } }
+				}
+			}
+		}
+	}
+	word = highmir.Words(64)
+	if plans < 450 { t.Error("most programs have a plan for each place") }
+}
