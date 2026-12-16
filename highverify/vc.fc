@@ -555,6 +555,25 @@ func (c *VC) region(g const *highmir.Graph, r u32, facts u32, depth u32) (u32, u
 		} else if op == highmir.NSlice || op == highmir.NLoad || op == highmir.NStore {
 			c.oblige(ObMemory, id, 0, facts, c.unknown(g, highmir.TBool), 0)
 			if n.Dst != 0 { v = c.unknown(g, highmir.TRef) }
+		} else if highmir.IsStatic(op) {
+			// The value of a variable is unknown; an index in its path must be in range.
+			ty := g.Statics[n.Imm].Type
+			for k := u32(0); k < n.ArgCount; k++ {
+				step := g.Args[n.ArgStart+k]
+				i := c.env[step]
+				if g.KindOf(ty) == highmir.TKStruct {
+					at, _ := g.Number(step)
+					ty = g.PartType(ty, u32(at))
+					continue
+				}
+				if u64(g.Types[ty].Len) <= highmir.Greatest(g.Erase(g.TypeOf(step)), c.lay.Word) {
+					in := c.term(TUlt, true, i, c.number(u64(g.Types[ty].Len), c.Terms[i].Bits), 0)
+					c.oblige(ObBounds, id, k, facts, in, 0)
+					facts = c.know(facts, in, 0)
+				}
+				ty = g.Types[ty].Elem
+			}
+			if op == highmir.NVarGet { v = c.unknown(g, g.TypeOf(n.Dst)) }
 		} else if op == highmir.NBits { v = a } else if highmir.IsFloatOp(op) {
 			// No rule of IEEE 754 is known here, only that the operation gives a value.
 			v = c.unknown(g, g.TypeOf(n.Dst))

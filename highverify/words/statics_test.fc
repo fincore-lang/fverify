@@ -1,0 +1,29 @@
+package words_test with Globals
+
+// Variables of the program in the proofs: the value is unknown, also right after a write.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/highmir/statics"
+	"github.com/fincore-lang/fmir/store"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+func TestProofsAboutVariables(t *testing.T) {
+	decide(t, "var @x: u8\n\nfunc @f() -> {u8 | eq(self, 0)} effects [State] {\n  %0: u8 = var_get @x\n  ret %0\n}\n", 0)
+	if rep.Total != 1 || rep.Proven != 0 { t.Error("the value is unknown") }
+	decide(t, "var @x: array(4, u8)\n\nfunc @f(%0: {u8 | ult(self, 4)}, %1: u8) -> u8 effects [State] {\n  var_set @x[%0], %1\n  %2: u8 = var_get @x[%0]\n  ret %2\n}\n", 0)
+	if rep.Total == 0 || rep.Proven != rep.Total { t.Error("both indices are in range") }
+	decide(t, "var @x: array(4, u8)\n\nfunc @f(%0: {u8 | ule(self, 4)}) -> u8 effects [State] {\n  %1: u8 = var_get @x[%0]\n  ret %1\n}\n", 0)
+	if rep.Disproved != 1 || rep.Results[0].Args[0] != 4 { t.Error("index 4 of 4") }
+}
+
+func TestProgramsWithVariables(t *testing.T) {
+	for i := u32(0); i < statics.Count; i++ {
+		p := statics.Get(i)
+		if !stored(const []byte(p.Text)) { t.Error(p.Name); return }
+		_ = highverify.VerifyGraph[store.Memory](&mem, &w, &g, highmir.Words(64), Budget, &rep)
+		if !rep.Complete || rep.Proven == rep.Total { t.Error(p.Name) } // every program has a case that traps
+	}
+}
