@@ -856,9 +856,16 @@ func (r *Ranges) read(g const *highmir.Graph, x const *Analysis, id u32, to u32,
 	at, n := r.objects(x, p)
 	for q := u32(0); q < n; q++ { if o := r.pts[at+q]; o == 0 || r.isWild(x, o) { r.set(to, anyRange()); return } }
 	if n == 0 { r.set(to, anyRange()); return } // the address is nil
-	if n == 1 {
-		c := r.memCell(r.pts[at], key)
-		r.touch(c, r.pts[at])
+	// Memory has types: `as` needs an object of the type, so a load of T reads only objects with a T.
+	want := highmir.TNone
+	if g.KindOf(g.TypeOf(p)) == highmir.TKPtr { want = g.Types[g.TypeOf(p)].Elem }
+	var m u32 = 0
+	var one u32 = 0
+	for q := u32(0); q < n; q++ { if o := r.pts[at+q]; r.mayHold(g, x, o, want) { m++; one = o } }
+	if m == 0 { r.set(to, anyRange()); return }
+	if m == 1 {
+		c := r.memCell(one, key)
+		r.touch(c, one)
 		r.follow(to, c, Range{})
 		return
 	}
@@ -871,10 +878,37 @@ func (r *Ranges) read(g const *highmir.Graph, x const *Analysis, id u32, to u32,
 	u := r.nodeUnion[r.state(id)] + k
 	if r.kind[u] == cellNo {
 		r.cell(u, cellShared, homeProgram, 0)
-		for q := u32(0); q < n; q++ { r.always(u, r.memCell(r.pts[at+q], key)) }
+		for q := u32(0); q < n; q++ { if r.mayHold(g, x, r.pts[at+q], want) { r.always(u, r.memCell(r.pts[at+q], key)) } }
 	}
-	for q := u32(0); q < n; q++ { r.touch(r.memCell(r.pts[at+q], key), r.pts[at+q]) }
+	for q := u32(0); q < n; q++ { if r.mayHold(g, x, r.pts[at+q], want) { r.touch(r.memCell(r.pts[at+q], key), r.pts[at+q]) } }
 	r.follow(to, u, Range{})
+}
+
+// mayHold: object `o` can have a value of type `want` in it. An object whose type is not known
+// can have anything.
+func (r const *Ranges) mayHold(g const *highmir.Graph, x const *Analysis, o u32, want u32) bool {
+	if want == highmir.TNone || o >= x.Rel.ObjCount { return true }
+	of := x.Rel.ObjOf[o]
+	var ty u32 = highmir.TNone
+	if x.Rel.ObjKind[o] == ObjCell { ty = g.Statics[of].Type } else if x.Rel.ObjKind[o] == ObjSite && of < g.NodeCount {
+		n := g.Nodes[of]
+		t := g.TypeOf(n.Dst)
+		if n.Op == highmir.NNew && g.KindOf(t) == highmir.TKPtr { ty = g.Types[t].Elem } else if g.KindOf(t) == highmir.TKSlice { ty = g.Types[t].Elem } else if t == highmir.TStr { ty = highmir.TU8 }
+	}
+	if ty == highmir.TNone { return true }
+	return contains(g, ty, want, 16)
+}
+
+func contains(g const *highmir.Graph, ty u32, want u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return true }
+	ty = g.Unfold(g.Erase(ty))
+	w := g.Unfold(g.Erase(want))
+	if ty == w || g.SameRep(ty, w) { return true }
+	k := g.KindOf(ty)
+	if k == highmir.TKVec || k == highmir.TKArray { return contains(g, g.Types[ty].Elem, want, depth-1) }
+	if k != highmir.TKStruct { return false }
+	for i := u32(0); i < g.Types[ty].Len; i++ { if contains(g, g.Args[g.Types[ty].Pred+i], want, depth-1) { return true } }
+	return false
 }
 
 // touch: an object with zeros has them in each place.
@@ -1073,15 +1107,22 @@ func (r *Ranges) index(g const *highmir.Graph, i u32, size Range) {
 
 func (r *Ranges) call(g const *highmir.Graph, x const *Analysis, n const *highmir.Node, id u32) bool {
 	if n.Op == highmir.NCallInd {
-		some := x.Rel.May(RTarget, id, AnyFunc, 0)
+		// The result is that of one of the targets; a target from outside gives any value.
+		unknown := x.Rel.May(RTarget, id, AnyFunc, 0)
+		some := unknown
+		fty := g.TypeOf(n.A)
+		d := r.b(n.Dst)
 		for k := u32(0); k < g.FuncCount; k++ {
-			if !x.target(id, k) { continue }
-			if g.Funcs[k].Extern { some = true; continue }
+			if !x.target(id, k) || !g.Fits(k, fty) { continue }
+			if g.Funcs[k].Extern { some = true; unknown = true; continue }
 			c := r.shared(g, k)
 			r.reach(g, n, id, c)
-			if r.returns[c] { some = true }
+			if !r.returns[c] { continue }
+			some = true
+			if d == 0 { continue }
+			for q := u32(0); q < partsOf(g, g.TypeOf(n.Dst)); q++ { if r.result[c] == 0 { r.set(d+q, anyRange()) } else { r.follow(d+q, r.result[c]+q, Range{}) } }
 		}
-		r.top(g, n.Dst)
+		if unknown { r.top(g, n.Dst) }
 		return some
 	}
 	f := n.Callee
