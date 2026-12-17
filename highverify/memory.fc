@@ -313,10 +313,12 @@ func (x *Analysis) collect(g const *highmir.Graph, f u32) {
 		n := g.Nodes[p.Node]
 		if w.itemCnt >= maxItems { w.full = true; return }
 		it := item{node: p.Node, dst: n.Dst, pos: w.pos[p.Node], start: w.pos[p.Node], exec: 1, call: n.Op == highmir.NCall || n.Op == highmir.NCallInd}
-		if x.impossible(p.Facts) { it.exec = 0 }
+		weighs := x.weighs(g, p.Node)
+		if weighs && x.impossible(p.Facts) { it.exec = 0 }
 		l := p.Loop
 		for step := u32(0); step < highmir.MaxDepth && l != 0; step++ {
-			it.exec = times(it.exec, x.repeats(l, &x.Loops[x.Funcs[f].Loops+l-1], p.Facts))
+			info := &x.Loops[x.Funcs[f].Loops+l-1]
+			if weighs { it.exec = times(it.exec, x.repeats(l, info, p.Facts)) } else if info.Status == Proven { it.exec = times(it.exec, plus(info.Backs, 1)) } else { it.exec = Endless }
 			it.loop = vc.Loops[l].Node
 			it.start = w.pos[it.loop]
 			l = vc.Loops[l].Parent

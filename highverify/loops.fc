@@ -84,6 +84,8 @@ type Analysis struct {
 	short   bool // some query had no answer
 	Asked   u32  // runs of the solver
 	OnlyEnds bool // Run answers only about loops and termination, not about memory
+	OnlyMemory bool // the ends of loops that use no memory are not looked at
+	makes    [highmir.MaxFuncs]bool // see allocating
 	mem     memWork
 }
 
@@ -156,42 +158,85 @@ func (x *Analysis) atLeast(facts u32, t u32, k u64, signed bool) bool {
 func (x *Analysis) upper(facts u32, t u32) u64 { return x.upperOf(facts, t, false) }
 
 func (x *Analysis) upperOf(facts u32, t u32, signed bool) u64 {
-	var lo u64 = 0
 	hi := x.top(t)
 	// Often there is no bound: one question instead of one for each bit.
 	if !x.atMost(facts, t, hi-1, signed) { return hi }
-	hi--
-	for step := u32(0); step < 64 && lo < hi; step++ {
+	if !signed { return x.width(facts, t, 0, hi-1, false, true) }
+	// The middle is 0: most numbers are near it.
+	zero := hi/2 + 1
+	if x.atMost(facts, t, zero-1, true) { return zero - 1 - x.downTo(facts, t, zero) }
+	return zero + x.width(facts, t, zero, hi-1-zero, true, true)
+}
+
+// width is the smallest w with t <= base + w, or with t >= base - w when `up` is false. The
+// answer for w = most is yes. First the number of bits of w is found, then w itself. Above 2^40 w
+// is only an upper bound: no loop runs so often.
+func (x *Analysis) width(facts u32, t u32, base u64, most u64, signed bool, up bool) u64 {
+	var lo u32 = 0
+	var hi u32 = 64
+	for step := u32(0); step < 7 && lo < hi; step++ {
 		mid := lo + (hi-lo)/2
-		if x.atMost(facts, t, mid, signed) { hi = mid } else { lo = mid + 1 }
+		if x.within(facts, t, base, least(most, ones(mid)), signed, up) { hi = mid } else { lo = mid + 1 }
 	}
-	return hi
+	if hi == 0 { return 0 }
+	b := least(most, ones(hi))
+	a := ones(hi-1) + 1
+	if hi > 40 { if b > 0 && x.within(facts, t, base, b-1, signed, up) { return b - 1 }; return b }
+	for step := u32(0); step < 64 && a < b; step++ {
+		mid := a + (b-a)/2
+		if x.within(facts, t, base, mid, signed, up) { b = mid } else { a = mid + 1 }
+	}
+	return b
+}
+
+func ones(n u32) u64 { if n >= 64 { return 0xFFFFFFFFFFFFFFFF }; return (u64(1) << u64(n)) - 1 }
+
+func (x *Analysis) within(facts u32, t u32, base u64, w u64, signed bool, up bool) bool {
+	if up { return x.atMost(facts, t, base+w, signed) }
+	return x.atLeast(facts, t, base-w, signed)
+}
+
+// downTo is how far below -1 every value is, when all are negative. It can be too small.
+func (x *Analysis) downTo(facts u32, t u32, zero u64) u64 {
+	var w u64 = 0
+	for k := u32(0); k < 64; k++ {
+		step := u64(1) << u64(63-k)
+		if step > zero-1-w || !x.atMost(facts, t, zero-1-w-step, true) { continue }
+		w += step
+	}
+	return w
 }
 
 // upperIn is the bound, if it is not above `limit`, else Endless.
 func (x *Analysis) upperIn(facts u32, t u32, limit u64) u64 {
 	if limit > x.top(t) { return x.upper(facts, t) }
 	if !x.atMost(facts, t, limit, false) { return Endless }
-	var lo u64 = 0
-	hi := limit
-	for step := u32(0); step < 64 && lo < hi; step++ {
-		mid := lo + (hi-lo)/2
-		if x.atMost(facts, t, mid, false) { hi = mid } else { lo = mid + 1 }
-	}
-	return hi
+	return x.width(facts, t, 0, limit, false, true)
 }
 
 func (x *Analysis) lower(facts u32, t u32) u64 { return x.lowerOf(facts, t, false) }
 
 func (x *Analysis) lowerOf(facts u32, t u32, signed bool) u64 {
-	var lo u64 = 1
-	hi := x.top(t)
 	if !x.atLeast(facts, t, 1, signed) { return 0 }
-	for step := u32(0); step < 64 && lo < hi; step++ {
-		mid := hi - (hi-lo)/2
-		if x.atLeast(facts, t, mid, signed) { lo = mid } else { hi = mid - 1 }
+	var base u64 = 0
+	if signed {
+		base = x.top(t)/2 + 1
+		if !x.atLeast(facts, t, base, true) { return base - x.width(facts, t, base, base-1, true, false) }
 	}
-	return lo
+	// The largest m with t >= base + m, from its first bit on.
+	var m u64 = 0
+	var n u32 = 0
+	lo := u32(0)
+	hi := u32(x.W.vc.Terms[t].Bits)
+	if signed { hi-- }
+	for step := u32(0); step < 7 && lo < hi; step++ {
+		mid := lo + (hi-lo)/2
+		if x.atLeast(facts, t, base+(u64(1)<<u64(mid)), signed) { lo = mid + 1; n = mid + 1 } else { hi = mid }
+	}
+	if n == 0 { return base }
+	m = u64(1) << u64(n-1)
+	for k := n - 1; k > 0 && n <= 41; k-- { if b := m | u64(1)<<u64(k-1); x.atLeast(facts, t, base+b, signed) { m = b } }
+	return base + m
 }
 
 // impossible reports whether the facts contradict each other: the place is never reached.
@@ -229,6 +274,7 @@ func (x *Analysis) repeats(l u32, info const *LoopInfo, facts u32) u64 {
 	if x.impossible(facts) { return 0 }
 	if info.Status != Proven { return Endless }
 	if info.Backs == 0 { return 1 }
+	if info.Backs > ones(40) { return plus(info.Backs, 1) } // a better number would change nothing
 	t := x.carried(l, info.Carried)
 	var n u64 = 0
 	if info.Up { n = steps(info.Base, x.upperOf(facts, t, info.Signed), info.Step) } else { n = steps(x.lowerOf(facts, t, info.Signed), info.Base, info.Step) }
@@ -457,6 +503,7 @@ func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, bud
 		x.Funcs[f] = FuncInfo{InScope: f == root || x.Rel.MayCall(root, f), Status: Proven, Depth: 1}
 		x.mem.done[f] = false
 	}
+	x.allocating(g)
 	x.contracts(g)
 	for f := u32(0); f < g.FuncCount; f++ {
 		me := &x.Funcs[f]
@@ -470,6 +517,7 @@ func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, bud
 		for l := u32(1); l <= n; l++ {
 			info := &x.Loops[x.LoopCnt]
 			x.LoopCnt++
+			if x.OnlyMemory && !x.matters(g, l) { *info = LoopInfo{Func: f, Node: x.W.vc.Loops[l].Node, Status: Unknown, Why: WhyBudget}; continue }
 			x.loop(g, f, l, info)
 			if info.Status != Proven && me.Status == Proven { me.Status = Unknown; me.Why = info.Why; me.Node = info.Node }
 			if info.Status == Disproved { me.Status = Disproved; me.Why = WhyNone; me.Node = info.Node }
@@ -496,6 +544,35 @@ func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, bud
 	}
 	if !x.OnlyEnds { x.memory(g) }
 	return true
+}
+
+// allocating marks the functions that can make an object, also through their calls.
+func (x *Analysis) allocating(g const *highmir.Graph) {
+	for f := u32(0); f < g.FuncCount; f++ { x.makes[f] = false }
+	for id := u32(1); id < g.NodeCount; id++ {
+		f := g.Regions[g.Nodes[id].In].Func
+		if !highmir.Allocates(g.Nodes[id].Op) || x.makes[f] { continue }
+		x.makes[f] = true
+		for h := u32(0); h < g.FuncCount; h++ { if x.Rel.MayCall(h, f) { x.makes[h] = true } }
+	}
+}
+
+// weighs: the node makes an object, or calls a function that can make one.
+func (x const *Analysis) weighs(g const *highmir.Graph, node u32) bool {
+	n := &g.Nodes[node]
+	if n.Op == highmir.NCall { return x.makes[n.Callee] }
+	return true
+}
+
+// matters: loop `l` of the last function repeats something that uses memory.
+func (x const *Analysis) matters(g const *highmir.Graph, l u32) bool {
+	vc := &x.W.vc
+	for i := u32(0); i < vc.PointCount; i++ {
+		if !x.weighs(g, vc.Points[i].Node) { continue }
+		in := vc.Points[i].Loop
+		for step := u32(0); step < highmir.MaxDepth && in != 0; step++ { if in == l { return true }; in = vc.Loops[in].Parent }
+	}
+	return false
 }
 
 // LoopText names loop `i` and says what is known about its end. The loops of a function are

@@ -409,6 +409,7 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 			a = Option{Place: highmir.PlaceArena, Scope: f, Slots: times(p.runs[s.Func], info.Exec), Why: p.whyStays(x, f, s.Obj)}
 			if a.Why == RejNone && x.Funcs[f].Recursive { a.Why = RejRecursive }
 			if a.Why == RejNone && a.Slots == Endless { a.Why = RejGrowth }
+			if a.Why == RejNone && t.Arena == 0 { a.Why = RejArena } // also for an object that never exists
 			// Keep room for both pools; other functions only if nothing excludes them.
 			if usize(s.OptionN)+4 > MaxOptions || (a.Why != RejNone && f != s.Func && f != p.Root) { continue }
 			p.option(s, a)
@@ -582,6 +583,37 @@ func (p *Planner) search(g const *highmir.Graph, x const *Analysis, t const *Tar
 	}
 }
 
+// simple takes the first place of each site that depends on no other site: not a pool, and one
+// arena at most. The heap is always such a place. It is for programs with too many plans.
+func (p *Planner) simple(g const *highmir.Graph, x const *Analysis, t const *Target) {
+	for i := usize(0); i < p.SiteN; i++ {
+		for k := u32(0); k < p.Sites[i].OptionN; k++ {
+			o := p.Sites[i].Options[k]
+			if o.Why != RejNone || pooled(o.Place) || o.Place == highmir.PlaceArena { continue }
+			p.pick[i] = k
+			if p.Evaluate(g, x, t, p.pick[:p.SiteN]).Ok { break }
+		}
+	}
+	e := p.Evaluate(g, x, t, p.pick[:p.SiteN])
+	for i := usize(0); i < p.SiteN; i++ { if p.pick[i] == unset { return }; p.Sites[i].Chosen = p.pick[i] }
+	p.Best = e
+}
+
+// WhyHeap is the reason why site `i` has no other place than the heap.
+func (p const *Planner) WhyHeap(i usize) u8 {
+	s := &p.Sites[i]
+	if s.Bytes > maxStride { return RejSize }
+	var why u8 = RejNone
+	for k := u32(0); k < s.OptionN; k++ {
+		o := s.Options[k]
+		if o.Place == highmir.PlaceHeap { continue }
+		if o.Why == RejNone { return RejTotal } // the place exists, but the whole plan did not fit
+		// A missing bound says more than the lifetime.
+		if why == RejNone || o.Why == RejGrowth || pooled(o.Place) && why != RejGrowth { why = o.Why }
+	}
+	return why
+}
+
 // Choose finds the best plan for the facts in `x`, which Analysis.Run computed for `root`.
 func (p *Planner) Choose(g const *highmir.Graph, x *Analysis, root u32, t const *Target) bool {
 	p.Root = root
@@ -616,6 +648,7 @@ func (p *Planner) Choose(g const *highmir.Graph, x *Analysis, root u32, t const 
 		p.cheapest[i-1] = plus(p.cheapest[i], c)
 	}
 	p.search(g, x, t, 0, 0, p.SiteN)
+	if !p.Best.Ok && t.Heap { p.simple(g, x, t) }
 	if p.Best.Ok { p.Status = PlanOk; return true }
 	if !p.Exact { return false }
 	p.Status = PlanRefused
