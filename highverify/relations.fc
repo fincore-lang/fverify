@@ -20,7 +20,7 @@ import (
 
 const (
 	MaxRelFacts usize = 32768
-	MaxObjects  usize = 2048
+	MaxObjects  usize = 8192
 
 	// Facts; the numbers are the inputs of the program below.
 	FAlloc  u8 = 0  // (value, object)
