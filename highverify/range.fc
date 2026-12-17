@@ -1,0 +1,2059 @@
+// Ranges of the numbers of a whole program (`highverify/range.fc`).
+//
+// The solver of loops.fc looks at one function. Here a number also goes through calls, results,
+// carried values, variables and fields of objects. A place where several values meet is a cell:
+// a carried value, the result of an `if` or of a loop, a parameter, the result of a
+// function, or a field of an object. The question is the range of each cell in one execution of
+// the root.
+//
+// Counting. A value is often "a cell plus k": the length after an append, or i+1. Such a
+// value that comes back to its cell makes an edge with weight k. In a group of cells that
+// depend on each other every growth is one execution of one edge. So
+//   most(group) = the largest value from outside + sum over the edges of k * executions
+// An edge executes as often as its node: the product of the repetitions of the loops around it,
+// and, if the cells live longer than one call, of the calls of its function.
+//
+// Reach. The walk starts with the root alone. A branch whose condition has one possible value is not
+// entered, and a function that nobody calls is not looked at. Rounds repeat until
+// nothing changes. Then the ranges agree with everything that can run: the first step of an
+// execution that leaves them would need an earlier one that leaves them. So an allocation in a
+// branch that stays closed never happens.
+//
+// Numbers are mathematical integers here. An operation that can wrap gives the range of its type.
+// Infinite means "no bound was found".
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	Infinite i64 = 0x7FFFFFFFFFFFFFFF
+
+	maxLeaves   usize = 1048576
+	maxInputs   usize = 524288
+	maxUndo     usize = 65536
+	maxNews     usize = 64
+	maxFacts    usize = 512
+	maxMemCells usize = 65536
+	memBuckets  usize = 16384
+	maxCallEdges usize = 131072
+	maxPts      usize = 1048576
+	maxTracked  u32 = 32 // parts of a value; a larger value is not followed
+	maxChain    u8 = 8
+	maxRounds   u32 = 600
+	maxCtx      usize = 32768
+	maxStates   usize = 2097152
+	maxBases    usize = 2097152
+	cloneCost   u32 = 8000 // nodes of a function and its calls
+	maxPasses   u32 = 2
+	maxBack     u32 = 25
+	maxChanges  u8 = 8 // then a side of a cell becomes infinite
+	depthLimit  u32 = 600
+
+	cellNo     u8 = 0
+	cellOwn    u8 = 1 // one value for each activation of its place
+	cellShared u8 = 2 // any code can change it
+
+	narrowTop i64 = 0x7FFFFFFF
+
+	maxTable u32 = 1024
+	keyTable u32 = 0x80000000 // plus the number of the element
+	// Plus the part of a slice or a text, 0 for a number: a part always stays the same part.
+	keyAny u32 = 0xFFFFFFE0 // stores through an address without a known field
+	keyAll u32 = 0xFFFFFFF0 // every store to the object
+
+	CauseNone  u8 = 0
+	CauseLoop  u8 = 1 // it grows in the loop Node, which has no bound
+	CauseCalls u8 = 2 // it grows at Node, in a function that runs without a bound
+	CauseValue u8 = 3 // Node gives a number without a bound
+
+	homeProgram u32 = 0xFFFFFFFF
+)
+
+// Range is lo..hi. lo > hi: no execution gave a value yet.
+type Range struct {
+	Lo i64
+	Hi i64
+}
+
+// input is a value that comes to a cell.
+type input struct {
+	cell u32
+	org  u32 // cell, 0 = none
+	dlo  i64
+	dhi  i64
+	own  Range // holds for every value of org
+	node u32
+	next bool // the node is the `next` of its loop
+	sure bool // a fact about memory: it stays in all rounds
+}
+
+type callEdge struct {
+	from u32
+	to   u32
+	node u32
+}
+
+type undone struct {
+	leaf u32
+	old  Range
+}
+
+// fact: value a + da < value b + db.
+type fact struct {
+	a  u32
+	da i64
+	b  u32
+	db i64
+}
+
+type news struct {
+	cond u32
+	yes  bool
+}
+
+// Guard has the numbers of a comparison a <= b: what a can be at most, and b at least.
+type Guard struct {
+	Known bool
+	A     i64
+	B     i64
+}
+
+// Cause says why an allocation has no bound.
+type Cause struct {
+	Kind u8
+	Node u32
+	If   u32 // the comparison that opens the branch of the allocation, 0 = none
+}
+
+// taken is a value at the end of a region, before the conditions of the region are forgotten.
+type taken struct {
+	org u32
+	dlo i64
+	dhi i64
+	own Range
+}
+
+type ends struct {
+	yields bool
+	v      [maxTracked]taken
+}
+
+type Ranges struct {
+	Ok      bool
+	Rounds  u32
+	lay     highmir.Layout
+
+	// A context is a function with its own cells. A small function gets one for each call, so one
+	// call with large numbers does not spoil the others. The state of a node is at the number
+	// nodeAt of the node in its context.
+	ctxN    u32
+	ctx     u32
+	ctxFn   [maxCtx]u32
+	ctxVals [maxCtx]u32
+	ctxNodes [maxCtx]u32
+	mainCtx [highmir.MaxFuncs]u32 // +1
+	cost    [highmir.MaxFuncs]u32
+	valPos  [highmir.MaxValues]u32 // position in the function, from 1; 0 for no value
+	nodePos [highmir.MaxNodes]u32
+	valFrom [highmir.MaxFuncs]u32 // the values of a function in valList
+	valCnt  [highmir.MaxFuncs]u32
+	valList [highmir.MaxValues]u32
+	nodeCnt [highmir.MaxFuncs]u32
+	base    [maxBases]u32 // first leaf of a value, 0 = not followed
+	baseN   u32
+	nodeN   u32
+	seen    [highmir.MaxNodes]bool // in some context
+	source  [highmir.MaxNodes]u32 // of an allocation without a bound: the leaf of its size
+	limit   [highmir.MaxNodes]Guard // of an `if` with a <= b
+	nodeOf  [maxStates]u32
+	valueOf [maxLeaves]u32 // 0 for memory and results
+	execs   [highmir.MaxNodes]u64 // the most in one context
+	loops   [highmir.MaxNodes]u64 // of a loop node: the most repetitions
+	solved  [highmir.MaxNodes]u64 // repetitions by loops.fc
+	note    [highmir.MaxNodes]Range // of an allocation: the number of elements; of a call of outside code: the last argument
+
+	ran     [maxStates]bool
+	clone   [maxStates]u32 // of a call: its context +1
+	tight   [maxStates]u64 // executions in one activation of its innermost loop
+	loopOf  [maxStates]u32
+	backs   [maxStates]u64 // of a loop node
+	measure [maxStates]u32 // of a loop node: a carried leaf
+	upward  [maxStates]bool
+	step    [maxStates]i64
+	entered [maxCtx]bool
+	returns [maxCtx]bool
+	result  [maxCtx]u32 // first leaf
+	sum     [maxCtx]u64
+	ctxOf   [maxStates]u32 // of a state
+	breaks  [maxStates]bool // of a loop node, in this round
+	nexts   [maxStates]bool
+	ptsAt   [highmir.MaxValues]u32 // objects of an address, +1
+	ptsN    [highmir.MaxValues]u32
+	pts     [maxPts]u32
+	ptsUsed usize
+	runs    [maxCtx]u64
+	again   [highmir.MaxFuncs]bool // recursive
+	memory  bool // objects are followed
+
+	leafN u32
+	own   [maxLeaves]Range // without the range of the cell
+	src   [maxLeaves]u32 // own value = src + off
+	off   [maxLeaves]Range
+	deep  [maxLeaves]u8
+	turn  [maxLeaves]u32 // own value = turn + by, also when the sum wraps; only a condition uses it
+	by    [maxLeaves]i64
+	cond  [maxLeaves]u32 // of the result of an `if`: its condition, and what each branch gives
+	ifYes [maxLeaves]Range
+	ifNo  [maxLeaves]Range
+	facts [maxFacts]fact // strict comparisons that hold here
+	factN usize
+	news  [maxNews]news // conditions that follow from a narrow range
+	newsN usize
+	lim   [maxLeaves]Range // of the type
+	kind  [maxLeaves]u8
+	cells [maxLeaves]Range
+	moves [maxLeaves]u8
+	home  [maxLeaves]u32 // context of an own cell
+	inLoop [maxLeaves]u32 // loop node around an own cell, the loop itself for a carried value
+	// Of a carried value in this round
+	first [maxLeaves]Range
+	minUp [maxLeaves]i64
+	maxUp [maxLeaves]i64
+	at    [maxLeaves]Range
+	grows [maxLeaves]bool // each way around its group goes up by one at least, see rises
+	odd   [maxLeaves]bool // a `next` whose value is not this one plus a number
+
+	inputs  [maxInputs]input
+	inputN  usize
+	sureN   usize
+	calls   [maxCallEdges]callEdge
+	callN   usize
+	undo    [maxUndo]undone
+	undoN   usize
+	dead    bool // the conditions contradict each other
+	changed bool
+	before  bool // the solver did not look at the loops yet
+	back    bool // the ranges are made smaller
+	full    bool
+
+	memLeaf [maxMemCells]u32
+	memObj  [maxMemCells]u32
+	memKey  [maxMemCells]u32
+	memNext [maxMemCells]u32
+	memHead [memBuckets]u32
+	memN    usize
+	zero    [MaxObjects]bool // holds zeros at some time
+	wild    [MaxObjects]bool // unknown code changes it
+	cellAlways [MaxObjects]bool // a variable of the program
+	rootFrom u32 // the parameters of the root
+	rootTo   u32
+	nodeUnion [maxStates]u32 // leaves for a load from several objects
+
+	// Groups of cells
+	head   [maxLeaves]u32 // inputs of a cell
+	link   [maxInputs]u32
+	num    [maxLeaves]u32
+	low    [maxLeaves]u32
+	group  [maxLeaves]u32
+	onStack [maxLeaves]bool
+	stack  [maxLeaves]u32
+	frames [maxLeaves]u32
+	iter   [maxLeaves]u32
+	found  [maxLeaves]Range
+	list   [maxLeaves]u32
+	listN  usize
+}
+
+func empty(r Range) bool { return r.Lo > r.Hi }
+
+func anyRange() Range { return Range{Lo: -Infinite, Hi: Infinite} }
+
+func just(k i64) Range { return Range{Lo: k, Hi: k} }
+
+func cut(a Range, b Range) Range {
+	if b.Lo > a.Lo { a.Lo = b.Lo }
+	if b.Hi < a.Hi { a.Hi = b.Hi }
+	return a
+}
+
+func cover(a Range, b Range) Range {
+	if empty(a) { return b }
+	if empty(b) { return a }
+	if b.Lo < a.Lo { a.Lo = b.Lo }
+	if b.Hi > a.Hi { a.Hi = b.Hi }
+	return a
+}
+
+// up and down add with the infinite ends. The result of up is never too small, of down never too large.
+func up(a i64, b i64) i64 {
+	if a == Infinite || b == Infinite { return Infinite }
+	if b > 0 && a > Infinite-b { return Infinite }
+	if b < 0 && a < -Infinite-b { return -Infinite }
+	return a + b
+}
+
+func down(a i64, b i64) i64 {
+	if a <= -Infinite || b <= -Infinite { return -Infinite }
+	if b > 0 && a > Infinite-b { return Infinite }
+	if b < 0 && a < -Infinite-b { return -Infinite }
+	return a + b
+}
+
+func shift(a Range, d Range) Range {
+	if empty(a) { return a }
+	return Range{Lo: down(a.Lo, d.Lo), Hi: up(a.Hi, d.Hi)}
+}
+
+func minus(a Range) Range { return Range{Lo: -a.Hi, Hi: -a.Lo} }
+
+func wideMul(a i64, b i64) i64 {
+	if a == 0 || b == 0 { return 0 }
+	neg := (a < 0) != (b < 0)
+	x := a
+	y := b
+	if x < 0 { x = -x }
+	if y < 0 { y = -y }
+	var r i64 = Infinite
+	if x > 0 && x != Infinite && y != Infinite && y <= Infinite/x { r = x * y }
+	if neg { return -r }
+	return r
+}
+
+func product(a Range, b Range) Range {
+	p := [4]i64{wideMul(a.Lo, b.Lo), wideMul(a.Lo, b.Hi), wideMul(a.Hi, b.Lo), wideMul(a.Hi, b.Hi)}
+	r := just(p[0])
+	for i := usize(1); i < 4; i++ { r = cover(r, just(p[i])) }
+	return r
+}
+
+func (r const *Ranges) limits(g const *highmir.Graph, ty u32) Range {
+	ty = g.Erase(ty)
+	if ty == highmir.TBool { return Range{Lo: 0, Hi: 1} }
+	if !highmir.IsInt(ty) { return anyRange() }
+	hi := highmir.Greatest(ty, r.lay.Word)
+	out := Range{Lo: 0, Hi: Infinite}
+	if hi < u64(Infinite) { out.Hi = i64(hi) }
+	if highmir.IsSigned(ty) {
+		out.Lo = i64(highmir.Least(ty, r.lay.Word))
+		if out.Lo < -Infinite { out.Lo = -Infinite }
+	}
+	return out
+}
+
+// Leaves
+
+func (r *Ranges) leaf(g const *highmir.Graph, ty u32) u32 {
+	if usize(r.leafN) >= maxLeaves { r.full = true; return 0 }
+	i := r.leafN
+	r.leafN++
+	r.group[i] = 0
+	r.valueOf[i] = 0
+	r.grows[i] = false
+	r.lim[i] = r.limits(g, ty)
+	r.own[i] = r.lim[i]
+	r.src[i] = 0
+	r.turn[i] = 0
+	r.deep[i] = 0
+	r.kind[i] = cellNo
+	r.turn[i] = 0
+	r.cond[i] = 0
+	return i
+}
+
+func (r *Ranges) leaves(g const *highmir.Graph, ty u32) u32 {
+	n := g.Leaves(ty)
+	if n == 0 || n > maxTracked { return 0 }
+	first := r.leafN
+	for k := u32(0); k < n; k++ { _ = r.leaf(g, g.LeafType(ty, k)) }
+	if r.full { return 0 }
+	return first
+}
+
+func (r const *Ranges) b(v u32) u32 { return r.baseIn(r.ctx, v) }
+func (r const *Ranges) baseIn(c u32, v u32) u32 { if v == 0 { return 0 }; return r.base[r.ctxVals[c]+r.valPos[v]] }
+
+// state is the number of a node in the context, 0 = no node.
+func (r const *Ranges) state(id u32) u32 { if id == 0 { return 0 }; return r.ctxNodes[r.ctx] + r.nodePos[id] }
+
+func (r *Ranges) tell(id u32, v Range) { r.note[id] = cover(r.note[id], v) }
+
+func (r *Ranges) cell(i u32, kind u8, home u32, loop u32) {
+	if i == 0 || r.kind[i] != cellNo { return }
+	r.kind[i] = kind
+	r.cells[i] = Range{Lo: 1, Hi: 0}
+	r.moves[i] = 0
+	r.home[i] = home
+	r.inLoop[i] = r.state(loop)
+}
+
+// alone is what is known without the range of the last cell; `org` is that cell.
+func (r const *Ranges) alone(i u32) taken {
+	out := taken{own: r.own[i]}
+	var d Range
+	for step := u8(0); step < 255; step++ {
+		if r.kind[i] != cellNo { out.org = i; break }
+		if r.src[i] == 0 { break }
+		d = shift(r.off[i], d)
+		i = r.src[i]
+		out.own = cut(out.own, shift(r.own[i], d))
+	}
+	out.dlo = d.Lo
+	out.dhi = d.Hi
+	return out
+}
+
+func (r const *Ranges) full1(t taken) Range {
+	if t.org == 0 { return t.own }
+	c := r.cells[t.org]
+	if empty(c) { return c }
+	return cut(t.own, shift(c, Range{Lo: t.dlo, Hi: t.dhi}))
+}
+
+func (r const *Ranges) of(i u32) Range { if i == 0 { return anyRange() }; return r.full1(r.alone(i)) }
+
+func (r *Ranges) set(i u32, v Range) {
+	if i == 0 { return }
+	r.src[i] = 0
+	r.turn[i] = 0
+	r.deep[i] = 0
+	r.own[i] = cut(v, r.lim[i])
+	if empty(r.own[i]) && !empty(v) { r.own[i] = r.lim[i] }
+}
+
+// follow: leaf i = leaf from + d, and no wrap is possible.
+func (r *Ranges) follow(i u32, from u32, d Range) {
+	if i == 0 { return }
+	if from == 0 { r.set(i, shift(r.of(from), d)); return }
+	if r.deep[from] >= maxChain {
+		// A long chain goes to its cell directly.
+		t := r.alone(from)
+		if t.org == 0 { r.set(i, shift(t.own, d)); return }
+		r.src[i] = t.org
+		r.turn[i] = 0
+		r.off[i] = shift(Range{Lo: t.dlo, Hi: t.dhi}, d)
+		r.deep[i] = 1
+		r.own[i] = cut(r.lim[i], shift(t.own, d))
+		return
+	}
+	r.src[i] = from
+	r.turn[i] = 0
+	r.off[i] = d
+	r.deep[i] = r.deep[from] + 1
+	r.own[i] = r.lim[i]
+}
+
+func (r *Ranges) same(i u32, t taken) {
+	if i == 0 { return }
+	if t.org == 0 { r.set(i, t.own); return }
+	r.follow(i, t.org, Range{Lo: t.dlo, Hi: t.dhi})
+	r.own[i] = cut(r.lim[i], t.own)
+}
+
+// part is leaf k of value v, 0 = not followed.
+func (r const *Ranges) part(v u32, k u32) u32 { if r.b(v) == 0 { return 0 }; return r.b(v) + k }
+
+func (r *Ranges) top(g const *highmir.Graph, v u32) {
+	if r.b(v) == 0 { return }
+	for k := u32(0); k < g.Leaves(g.TypeOf(v)); k++ { r.set(r.b(v)+k, anyRange()) }
+}
+
+func (r *Ranges) copyOf(g const *highmir.Graph, v u32, from u32, at u32) {
+	if r.b(v) == 0 { return }
+	if r.b(from) == 0 { r.top(g, v); return }
+	for k := u32(0); k < g.Leaves(g.TypeOf(v)); k++ { r.follow(r.b(v)+k, r.b(from)+at+k, Range{}) }
+}
+
+// ready: an execution gave every operand a value.
+func (r const *Ranges) ready(g const *highmir.Graph, v u32) bool {
+	if v == 0 || r.b(v) == 0 { return true }
+	for k := u32(0); k < g.Leaves(g.TypeOf(v)); k++ { if empty(r.of(r.b(v)+k)) { return false } }
+	return true
+}
+
+// Conditions
+
+func (r *Ranges) narrow(i u32, v Range) {
+	for step := u8(0); step < 255 && i != 0; step++ {
+		was := r.own[i]
+		now := cut(was, v)
+		if now.Lo != was.Lo || now.Hi != was.Hi {
+			if r.undoN >= maxUndo { r.full = true; return }
+			r.undo[r.undoN] = undone{leaf: i, old: was}
+			r.undoN++
+			r.own[i] = now
+		}
+		if empty(r.of(i)) { r.dead = true; return }
+		if r.cond[i] != 0 && (now.Lo != was.Lo || now.Hi != was.Hi) && r.newsN < maxNews {
+			// Only one branch can give such a value, so its condition holds.
+			if empty(cut(now, r.ifYes[i])) { r.news[r.newsN] = news{cond: r.cond[i]}; r.newsN++ } else if empty(cut(now, r.ifNo[i])) { r.news[r.newsN] = news{cond: r.cond[i], yes: true}; r.newsN++ }
+		}
+		if t := r.turn[i]; t != 0 {
+			// Each value here comes from one value there, so a narrow range moves back.
+			if now.Lo <= -Infinite || now.Hi == Infinite { return }
+			v = shift(now, just(-r.by[i]))
+			if v.Lo < r.lim[t].Lo || v.Hi > r.lim[t].Hi { return }
+			i = t
+			continue
+		}
+		// The content of memory can be another one later, so a condition stays with the value.
+		if r.kind[i] != cellNo || r.src[i] == 0 || r.off[i].Lo != r.off[i].Hi || r.kind[r.src[i]] == cellShared { return }
+		d := r.off[i].Lo
+		v = shift(v, just(-d))
+		i = r.src[i]
+	}
+}
+
+func (r *Ranges) forget(mark usize) {
+	for step := usize(0); step < maxUndo && r.undoN > mark; step++ {
+		r.undoN--
+		// Leaf 0 stands for a fact.
+		if r.undo[r.undoN].leaf == 0 { if r.factN > 0 { r.factN-- }; continue }
+		r.own[r.undo[r.undoN].leaf] = r.undo[r.undoN].old
+	}
+	r.dead = false
+}
+
+// distance bounds a - b, also when both depend on one value.
+func (r const *Ranges) distance(a u32, b u32) Range { d, _ := r.apart(a, b); return d }
+
+// apart also says whether both depend on one value; then the answer does not use its range.
+func (r const *Ranges) apart(a u32, b u32) (Range, bool) {
+	x := r.of(a)
+	y := r.of(b)
+	out := shift(x, minus(y))
+	if a == 0 || b == 0 { return out, false }
+	var da Range
+	i := a
+	for s := u8(0); s < maxChain; s++ {
+		var db Range
+		j := b
+		for t := u8(0); t < maxChain; t++ {
+			if i == j { return shift(da, minus(db)), true }
+			if r.kind[j] != cellNo || r.src[j] == 0 || r.kind[r.src[j]] == cellShared { break }
+			db = shift(r.off[j], db)
+			j = r.src[j]
+		}
+		if r.kind[i] != cellNo || r.src[i] == 0 || r.kind[r.src[i]] == cellShared { break }
+		da = shift(r.off[i], da)
+		i = r.src[i]
+	}
+	return out, false
+}
+
+func turned(op u8) u8 {
+	if op == highmir.NUlt { return highmir.NUle }
+	return highmir.NUlt
+}
+
+// compared gives the range of a comparison.
+func (r const *Ranges) compared(op u8, a u32, b u32) Range {
+	d := r.distance(a, b)
+	if empty(d) { return Range{Lo: 0, Hi: 1} }
+	if op == highmir.NUlt || op == highmir.NSlt { if d.Hi < 0 { return just(1) }; if d.Lo >= 0 { return just(0) } }
+	if op == highmir.NUle || op == highmir.NSle { if d.Hi <= 0 { return just(1) }; if d.Lo > 0 { return just(0) } }
+	if op == highmir.NEq { if d.Lo > 0 || d.Hi < 0 { return just(0) }; if d.Lo == 0 && d.Hi == 0 { return just(1) } }
+	if op == highmir.NNe { if d.Lo > 0 || d.Hi < 0 { return just(1) }; if d.Lo == 0 && d.Hi == 0 { return just(0) } }
+	return Range{Lo: 0, Hi: 1}
+}
+
+// less: a < b, or a <= b.
+func (r *Ranges) less(a u32, b u32, strict bool) {
+	var k i64 = 0
+	if strict { k = 1 }
+	x := r.of(a)
+	y := r.of(b)
+	if y.Hi != Infinite { r.narrow(a, Range{Lo: -Infinite, Hi: up(y.Hi, -k)}) }
+	if x.Lo > -Infinite { r.narrow(b, Range{Lo: down(x.Lo, k), Hi: Infinite}) }
+	if strict && a != 0 && b != 0 && r.factN < maxFacts && r.undoN < maxUndo {
+		p, dp := r.start(a)
+		q, dq := r.start(b)
+		r.facts[r.factN] = fact{a: p, da: dp, b: q, db: dq}
+		r.factN++
+		r.undo[r.undoN] = undone{}
+		r.undoN++
+	}
+}
+
+// start follows exact distances back to the first value, which is the same in all uses.
+func (r const *Ranges) start(i u32) (u32, i64) {
+	var d i64 = 0
+	for step := u8(0); step < 64; step++ {
+		if r.kind[i] != cellNo || r.src[i] == 0 || r.off[i].Lo != r.off[i].Hi || r.kind[r.src[i]] == cellShared { break }
+		d = up(d, r.off[i].Lo)
+		i = r.src[i]
+	}
+	return i, d
+}
+
+// over is the smallest b - a that a fact gives, -Infinite without one.
+func (r const *Ranges) over(a u32, b u32) i64 {
+	p, dp := r.start(a)
+	q, dq := r.start(b)
+	var best i64 = -Infinite
+	for k := usize(0); k < r.factN && k < maxFacts; k++ {
+		f := &r.facts[k]
+		// b - a = (b0 + dq) - (a0 + dp), and b0 + db >= a0 + da + 1.
+		if f.a == p && f.b == q { best = wider(best, f.da+1-f.db+dq-dp) }
+	}
+	return best
+}
+
+func lastOf(g const *highmir.Graph, region u32) u32 {
+	id := g.Regions[region].Last
+	return id
+}
+
+// assume adds what follows from `v == yes`.
+func (r *Ranges) assume(g const *highmir.Graph, v u32, yes bool, depth u32) decreases(depth) {
+	if depth == 0 { return }
+	first := r.newsN
+	r.holds(g, v, yes, depth-1)
+	for k := first; k < r.newsN && k < maxNews && !r.dead; k++ { q := r.news[k]; r.assume(g, q.cond, q.yes, depth-1) }
+	r.newsN = first
+}
+
+func (r *Ranges) holds(g const *highmir.Graph, v u32, yes bool, depth u32) decreases(depth) {
+	if v == 0 || r.dead { return }
+	if yes { r.narrow(r.part(v, 0), just(1)) } else { r.narrow(r.part(v, 0), just(0)) }
+	if depth == 0 || r.dead || g.Values[v].Def == 0 { return }
+	n := g.Nodes[g.Values[v].Def]
+	if n.Dst != v { return }
+	op := n.Op
+	if op == highmir.NNot { r.assume(g, n.A, !yes, depth-1); return }
+	if op == highmir.NAnd && yes || op == highmir.NOr && !yes { r.assume(g, n.A, yes, depth-1); r.assume(g, n.B, yes, depth-1); return }
+	if op == highmir.NAnd || op == highmir.NOr {
+		// One side is decided already: then the other one decides.
+		other := just(1)
+		if op == highmir.NOr { other = just(0) }
+		a := r.of(r.part(n.A, 0))
+		b := r.of(r.part(n.B, 0))
+		if a.Lo == other.Lo && a.Hi == other.Hi { r.assume(g, n.B, yes, depth-1) } else if b.Lo == other.Lo && b.Hi == other.Hi { r.assume(g, n.A, yes, depth-1) }
+		return
+	}
+	if op == highmir.NIf {
+		// `a && b` is an `if` with a constant in one branch. That branch did not run.
+		x := g.Nodes[lastOf(g, n.Then)]
+		y := g.Nodes[lastOf(g, n.Else)]
+		var want i64 = 0
+		if yes { want = 1 }
+		if x.Op != highmir.NYield || y.Op != highmir.NYield { return }
+		a := r.of(r.part(x.A, 0))
+		b := r.of(r.part(y.A, 0))
+		if want < a.Lo || want > a.Hi { r.assume(g, n.A, false, depth-1); r.assume(g, y.A, yes, depth-1) } else if want < b.Lo || want > b.Hi { r.assume(g, n.A, true, depth-1); r.assume(g, x.A, yes, depth-1) }
+		return
+	}
+	if !highmir.IsInt(g.Erase(g.TypeOf(n.A))) { return }
+	a := r.part(n.A, 0)
+	b := r.part(n.B, 0)
+	if op == highmir.NUlt || op == highmir.NSlt { if yes { r.less(a, b, true) } else { r.less(b, a, false) } } else if op == highmir.NUle || op == highmir.NSle { if yes { r.less(a, b, false) } else { r.less(b, a, true) } } else if op == highmir.NEq && yes || op == highmir.NNe && !yes {
+		x := r.of(a)
+		y := r.of(b)
+		r.narrow(a, y)
+		r.narrow(b, x)
+	} else if op == highmir.NEq || op == highmir.NNe {
+		x := r.of(a)
+		y := r.of(b)
+		if y.Lo == y.Hi { if x.Lo == y.Lo { r.narrow(a, Range{Lo: down(x.Lo, 1), Hi: Infinite}) } else if x.Hi == y.Lo { r.narrow(a, Range{Lo: -Infinite, Hi: up(x.Hi, -1)}) } }
+	}
+}
+
+// Cells
+
+func (r *Ranges) comes(cell u32, t taken, node u32, next bool) {
+	if cell == 0 { return }
+	if r.inputN >= maxInputs { r.full = true; return }
+	r.inputs[r.inputN] = input{cell: cell, org: t.org, dlo: t.dlo, dhi: t.dhi, own: t.own, node: r.state(node), next: next}
+	r.inputN++
+	// A value from outside the group of the cell can go in at once, so a round carries it far. One from
+	// the group waits for settle, which counts how often it grows.
+	if r.Rounds > 1 && !r.back && (t.org == 0 || r.group[t.org] != r.group[cell]) { r.opens(cell, r.full1(t)) }
+}
+
+// opens makes the range of a cell larger at once; solve looks at it again.
+func (r *Ranges) opens(cell u32, v Range) {
+	if cell == 0 || empty(v) { return }
+	r.grow(cell, cover(r.cells[cell], cut(v, r.lim[cell])))
+}
+
+func (r *Ranges) grow(cell u32, now Range) {
+	was := r.cells[cell]
+	if now.Lo == was.Lo && now.Hi == was.Hi || empty(now) { return }
+	r.changed = true
+	if !empty(was) {
+		if r.moves[cell] < 255 { r.moves[cell]++ }
+		if r.moves[cell] > maxChanges {
+			// In steps. Below the end of the type a sum does not wrap, so its distance is still known, and
+			// other cells get time to find a bound that stops this one.
+			lim := r.lim[cell]
+			if now.Hi > was.Hi { now.Hi = stage(now.Hi, lim.Hi) }
+			if now.Lo < was.Lo { now.Lo = -stage(-now.Lo, -lim.Lo) }
+		}
+	}
+	r.cells[cell] = now
+}
+
+func stage(v i64, end i64) i64 {
+	steps := [4]i64{0x100000000, 0x1000000000000, 0x1000000000000000, 0x4000000000000000}
+	for i := usize(0); i < 4; i++ { if v <= steps[i] && steps[i] < end { return steps[i] } }
+	if v <= end/2 { return end / 2 }
+	return end
+}
+
+// give sends all parts of a value to cells.
+func (r *Ranges) give(g const *highmir.Graph, ty u32, cells u32, v u32, node u32, next bool) {
+	if cells == 0 { return }
+	for k := u32(0); k < g.Leaves(ty) && k < maxTracked; k++ {
+		t := taken{own: anyRange()}
+		if r.b(v) != 0 { t = r.alone(r.b(v) + k) }
+		r.comes(cells+k, t, node, next)
+	}
+}
+
+// Memory
+
+// place finds the cell of a place in an object, or makes it.
+func (r *Ranges) place(obj u32, key u32) (u32, bool) {
+	h := usize((obj*2654435761 ^ key*40503) % u32(memBuckets))
+	at := r.memHead[h]
+	for step := usize(0); step < maxMemCells && at != 0; step++ {
+		if r.memObj[at] == obj && r.memKey[at] == key { return r.memLeaf[at], false }
+		at = r.memNext[at]
+	}
+	i := r.blank()
+	if r.memN >= maxMemCells || i == 0 { r.full = true; return 0, false }
+	r.cell(i, cellShared, homeProgram, 0)
+	at = u32(r.memN)
+	r.memN++
+	r.memLeaf[at] = i
+	r.memObj[at] = obj
+	r.memKey[at] = key
+	r.memNext[at] = r.memHead[h]
+	r.memHead[h] = at
+	return i, true
+}
+
+func (r *Ranges) blank() u32 {
+	if usize(r.leafN) >= maxLeaves { r.full = true; return 0 }
+	i := r.leafN
+	r.leafN++
+	r.group[i] = 0
+	r.valueOf[i] = 0
+	r.lim[i] = anyRange()
+	r.own[i] = anyRange()
+	r.src[i] = 0
+	r.turn[i] = 0
+	r.deep[i] = 0
+	r.kind[i] = cellNo
+	r.turn[i] = 0
+	r.cond[i] = 0
+	return i
+}
+
+func (r *Ranges) memCell(obj u32, key u32) u32 {
+	i, fresh := r.place(obj, key)
+	if !fresh || (key >= keyAny && key < keyAll) { return i }
+	part := key % 16
+	if key >= keyTable && key < keyAny { part = 0 }
+	some, _ := r.place(obj, keyAny+part)
+	r.always(i, some)
+	if key < keyAll {
+		all, first := r.place(obj, keyAll+part)
+		if first { r.always(all, some) }
+		r.always(all, i)
+	}
+	return i
+}
+
+// objects lists what `p` can point to.
+func (r *Ranges) objects(x const *Analysis, p u32) (u32, u32) {
+	if r.ptsAt[p] == 0 {
+		at := r.ptsUsed
+		for o := u32(0); o < x.Rel.ObjCount; o++ {
+			if !x.Rel.PointsTo(p, o) { continue }
+			if r.ptsUsed >= maxPts { r.full = true; return 0, 0 }
+			r.pts[r.ptsUsed] = o
+			r.ptsUsed++
+		}
+		r.ptsAt[p] = u32(at) + 1
+		r.ptsN[p] = u32(r.ptsUsed - at)
+	}
+	return r.ptsAt[p] - 1, r.ptsN[p]
+}
+
+// always: what cell `from` holds can be in cell `to` too. These inputs stay at the end of the table.
+func (r *Ranges) always(to u32, from u32) {
+	if to == 0 || from == 0 { return }
+	if r.sureN >= maxInputs/2 { r.full = true; return }
+	r.sureN++
+	r.inputs[maxInputs-r.sureN] = input{cell: to, org: from, own: anyRange(), sure: true}
+	r.changed = true
+}
+
+// keyOf names the place of leaf `k` of a value of type `ty` in memory: the innermost structure, its
+// field, and the part of a slice or a text. `last` is the node of the address for a
+// value that is no structure.
+func (r const *Ranges) keyOf(g const *highmir.Graph, ty u32, k u32, last const *highmir.Node) u32 {
+	var key u32 = keyAny
+	if last.Op == highmir.NAddr || last.Op == highmir.NVarAddr || last.Op == highmir.NVarGet || last.Op == highmir.NVarSet {
+		if last.ArgCount > 0 && !(last.Op == highmir.NAddr && last.ArgCount == 1 && g.KindOf(g.TypeOf(last.A)) == highmir.TKSlice) {
+			s, f := g.LastStep(last)
+			if s != highmir.TNone { key = (g.Types[s].Len%4096)*65536 + (f%4096)*16 }
+		}
+	}
+	for step := u32(0); step < 40; step++ {
+		ty = g.Unfold(ty)
+		t := g.Types[ty]
+		if t.Kind == highmir.TKVec || t.Kind == highmir.TKArray {
+			n := g.Leaves(t.Elem)
+			if n == 0 { return keyAny + k%16 }
+			k = k % n
+			ty = t.Elem
+			continue
+		}
+		if t.Kind != highmir.TKStruct { break }
+		next := highmir.TNone
+		for i := u32(0); i < t.Len; i++ {
+			p := g.Args[t.Pred+i]
+			n := g.Leaves(p)
+			if k < n { next = p; key = (t.Len%4096)*65536 + (i%4096)*16; break }
+			k -= n
+		}
+		ty = next
+	}
+	return key + k%16
+}
+
+// objectOfVar is the number of a variable; the numbers of Relate come first.
+func (r const *Ranges) objectOfVar(x const *Analysis, v u32) u32 {
+	if o := x.Rel.VarObject(v); o != 0 { return o }
+	return u32(MaxObjects) + v
+}
+
+func (r const *Ranges) isWild(x const *Analysis, o u32) bool { return o < u32(MaxObjects) && r.wild[o] }
+
+// read gives leaf `to` the content of a place in one of the objects that `p` can point to, or of
+// variable `v`.
+func (r *Ranges) read(g const *highmir.Graph, x const *Analysis, id u32, to u32, k u32, key u32, p u32, obj u32) {
+	if to == 0 { return }
+	if !r.memory { r.set(to, anyRange()); return }
+	if key >= keyAny && key < keyAll { key += keyAll - keyAny }
+	if p == 0 {
+		if r.isWild(x, obj) { r.set(to, anyRange()); return }
+		c := r.memCell(obj, key)
+		r.touch(c, obj)
+		r.follow(to, c, Range{})
+		return
+	}
+	at, n := r.objects(x, p)
+	for q := u32(0); q < n; q++ { if o := r.pts[at+q]; o == 0 || r.isWild(x, o) { r.set(to, anyRange()); return } }
+	if n == 0 { r.set(to, anyRange()); return } // the address is nil
+	if n == 1 {
+		c := r.memCell(r.pts[at], key)
+		r.touch(c, r.pts[at])
+		r.follow(to, c, Range{})
+		return
+	}
+	if r.nodeUnion[r.state(id)] == 0 {
+		first := r.leafN
+		for q := u32(0); q < maxTracked; q++ { _ = r.blank() }
+		if r.full { return }
+		r.nodeUnion[r.state(id)] = first
+	}
+	u := r.nodeUnion[r.state(id)] + k
+	if r.kind[u] == cellNo {
+		r.cell(u, cellShared, homeProgram, 0)
+		for q := u32(0); q < n; q++ { r.always(u, r.memCell(r.pts[at+q], key)) }
+	}
+	for q := u32(0); q < n; q++ { r.touch(r.memCell(r.pts[at+q], key), r.pts[at+q]) }
+	r.follow(to, u, Range{})
+}
+
+// touch: an object with zeros has them in each place.
+func (r *Ranges) touch(c u32, o u32) {
+	if c != 0 && (o >= u32(MaxObjects) || r.zero[o]) { r.comes(c, taken{own: just(0)}, 0, false) }
+}
+
+func (r *Ranges) write(g const *highmir.Graph, x const *Analysis, id u32, key u32, p u32, obj u32, t taken) {
+	if !r.memory { return }
+	if p == 0 { r.comes(r.memCell(obj, key), t, id, false); return }
+	at, n := r.objects(x, p)
+	for q := u32(0); q < n; q++ { if o := r.pts[at+q]; o != 0 && !r.isWild(x, o) { r.comes(r.memCell(o, key), t, id, false) } }
+}
+
+// setsAll: the store after the allocation gives the whole object its first content.
+func setsAll(g const *highmir.Graph, id u32) bool {
+	p := g.Nodes[id].Dst
+	at := g.Nodes[id].Next
+	for step := u32(0); step < 4096 && at != 0; step++ {
+		n := &g.Nodes[at]
+		if n.Op == highmir.NStore { return n.A == p }
+		if n.Op == highmir.NIf || n.Op == highmir.NLoop || n.Op == highmir.NCall || n.Op == highmir.NCallInd || n.Op == highmir.NLoad || n.Op == highmir.NCopy || n.Op == highmir.NVarSet || n.Op == highmir.NVarGet || n.Op == highmir.NConcat || n.Op == highmir.NStrOf || n.Op == highmir.NBytesOf || n.Op == highmir.NYield || n.Op == highmir.NNext || n.Op == highmir.NBreak || n.Op == highmir.NRet || highmir.IsUnsafe(n.Op) { return false }
+		at = n.Next
+	}
+	return false
+}
+
+// Executions
+
+// timesHere bounds how often the body of the innermost loop can come to this point.
+func (r const *Ranges) timesHere(loop u32) u64 {
+	if loop == 0 { return 1 }
+	loop = r.state(loop)
+	n := plus(r.backs[loop], 1)
+	m := r.measure[loop]
+	if m == 0 { return n }
+	now := r.of(m)
+	if empty(now) { return 0 }
+	if r.upward[loop] { return least(n, between(r.first[m].Lo, now.Hi, r.step[loop])) }
+	return least(n, between(now.Lo, r.first[m].Hi, r.step[loop]))
+}
+
+// between counts numbers from lo to hi with distance c.
+func between(lo i64, hi i64, c i64) u64 {
+	if lo <= -Infinite || hi == Infinite || c <= 0 { return Endless }
+	if hi < lo { return 0 }
+	d := shift(just(hi), just(-lo)).Hi
+	if d == Infinite { return Endless }
+	return u64(d/c) + 1
+}
+
+// inCall is the number of executions of a node in one call of its function, or in one run of loop `top`.
+func (r const *Ranges) inCall(node u32, next bool, top u32) u64 {
+	if node == 0 { return 1 }
+	l := r.loopOf[node]
+	n := r.tight[node]
+	if next { n = least(n, r.backs[l]) }
+	for step := u32(0); step < depthLimit && l != 0 && l != top; step++ {
+		n = times(n, r.tight[l])
+		l = r.loopOf[l]
+	}
+	return n
+}
+
+// Walk
+
+func (r *Ranges) yieldOf(g const *highmir.Graph, v u32, out *ends) {
+	out.yields = true
+	if v == 0 || r.b(v) == 0 { for k := usize(0); k < usize(maxTracked); k++ { out.v[k] = taken{own: anyRange()} }; return }
+	for k := u32(0); k < g.Leaves(g.TypeOf(v)) && k < maxTracked; k++ { out.v[k] = r.alone(r.b(v) + k) }
+}
+
+func (r *Ranges) number(g const *highmir.Graph, n const *highmir.Node) {
+	op := n.Op
+	i := r.part(n.Dst, 0)
+	if i == 0 { return }
+	a := r.part(n.A, 0)
+	b := r.part(n.B, 0)
+	x := r.of(a)
+	y := r.of(b)
+	lim := r.lim[i]
+	var v Range
+	if op == highmir.NAdd || op == highmir.NSub {
+		if op == highmir.NSub {
+			d, one := r.apart(a, b)
+			v = cut(shift(x, minus(y)), d)
+			if one && d.Lo >= lim.Lo && d.Hi <= lim.Hi && d.Hi != Infinite { r.set(i, d); return }
+		} else { v = shift(x, y) }
+		wraps := v.Lo < lim.Lo || v.Hi > lim.Hi || v.Hi == Infinite || v.Lo <= -Infinite
+		if n.Mode == highmir.ModeWrap && wraps {
+			r.set(i, anyRange())
+			if y.Lo == y.Hi && a != 0 && lim.Lo <= -Infinite { r.turn[i] = a; r.by[i] = y.Lo; if op == highmir.NSub { r.by[i] = -y.Lo } }
+			return
+		}
+		if op == highmir.NSub { y = minus(y) }
+		if x.Lo == x.Hi && y.Lo == y.Hi && v.Lo == v.Hi && r.kind[a] == cellNo && r.src[a] == 0 { r.set(i, v); return }
+		// The part that moves less is the distance.
+		if y.Hi != Infinite && y.Lo > -Infinite && (op == highmir.NSub || narrower(y, x)) { r.follow(i, a, y) } else if op == highmir.NAdd && x.Hi != Infinite && x.Lo > -Infinite { r.follow(i, b, x) } else { r.set(i, v) }
+		if r.src[i] == a && a != 0 { r.own[i] = cut(r.own[i], shift(r.alone(a).own, y)) } else if r.src[i] == b && b != 0 { r.own[i] = cut(r.own[i], shift(r.alone(b).own, x)) }
+		if empty(r.own[i]) { r.own[i] = lim }
+		return
+	}
+	if op == highmir.NMul {
+		v = product(x, y)
+		if n.Mode == highmir.ModeWrap && (v.Lo < lim.Lo || v.Hi > lim.Hi || v.Hi == Infinite || v.Lo <= -Infinite) { v = anyRange() }
+		// n*3 is n plus at least n.Lo*2: so a loop with such a step ends.
+		if a != 0 && y.Lo == y.Hi && y.Lo >= 1 && x.Lo >= 0 && v.Hi != Infinite && v.Lo > -Infinite { r.follow(i, a, product(x, just(y.Lo-1))); return }
+	} else if op == highmir.NDiv {
+		if a != 0 && y.Lo == y.Hi && y.Lo >= 2 && x.Lo >= 0 && x.Hi != Infinite {
+			r.follow(i, a, Range{Lo: x.Hi/y.Lo - x.Hi, Hi: x.Lo/y.Lo - x.Lo})
+			r.own[i] = cut(r.own[i], Range{Lo: 0, Hi: x.Hi / y.Lo})
+			return
+		}
+		v = x
+		if x.Lo >= 0 && y.Lo >= 1 {
+			v.Lo = 0
+			if x.Hi != Infinite { v.Hi = x.Hi / y.Lo }
+			if y.Hi != Infinite && y.Hi > 0 { v.Lo = x.Lo / y.Hi }
+		} else { v = anyRange() }
+	} else if op == highmir.NRem {
+		v = anyRange()
+		if y.Lo >= 1 && y.Hi != Infinite { v.Hi = y.Hi - 1; if x.Lo >= 0 { v.Lo = 0 } else { v.Lo = 1 - y.Hi } }
+		if x.Lo >= 0 && y.Lo >= 1 { v.Lo = 0; if x.Hi < v.Hi { v.Hi = x.Hi } }
+	} else if op == highmir.NBand {
+		v = anyRange()
+		if x.Lo >= 0 || y.Lo >= 0 { v.Lo = 0 }
+		if x.Lo >= 0 { v.Hi = x.Hi }
+		if y.Lo >= 0 && y.Hi < v.Hi { v.Hi = y.Hi }
+	} else if op == highmir.NBor || op == highmir.NBxor {
+		v = anyRange()
+		if x.Lo >= 0 && y.Lo >= 0 && x.Hi != Infinite && y.Hi != Infinite {
+			var m i64 = 1
+			for s := u32(0); s < 62 && (m <= x.Hi || m <= y.Hi); s++ { m = m * 2 }
+			v = Range{Lo: 0, Hi: m - 1}
+			if op == highmir.NBor { v.Lo = x.Lo; if y.Lo > x.Lo { v.Lo = y.Lo } }
+			if m <= x.Hi || m <= y.Hi { v.Hi = Infinite }
+		}
+	} else if op == highmir.NShr {
+		v = anyRange()
+		if x.Lo >= 0 {
+			v.Lo = 0
+			v.Hi = x.Hi
+			if y.Lo > 0 && x.Hi != Infinite { if y.Lo > 62 { v.Hi = 0 } else { v.Hi = x.Hi >> u64(y.Lo) } } else if y.Lo > 0 && lim.Hi == Infinite { if y.Lo > 1 { if y.Lo > 63 { v.Hi = 0 } else { v.Hi = i64(u64(0xFFFFFFFFFFFFFFFF) >> u64(y.Lo)) } } }
+			if y.Hi >= 0 && y.Hi <= 62 { v.Lo = x.Lo >> u64(y.Hi) }
+		}
+	} else if op == highmir.NShl {
+		v = anyRange()
+		if x.Lo >= 0 && y.Lo >= 0 && y.Hi <= 62 {
+			v = product(x, Range{Lo: i64(1) << u64(y.Lo), Hi: i64(1) << u64(y.Hi)})
+			if v.Hi > lim.Hi || v.Hi == Infinite { v = anyRange() }
+		}
+	} else if op == highmir.NConv {
+		// Infinite is the largest number of the type: below 2^63 for a signed one.
+		if a != 0 && x.Lo >= lim.Lo && x.Hi <= lim.Hi && (x.Hi != Infinite || r.lim[a].Lo < 0 || lim.Lo == 0) { r.follow(i, a, Range{}); return }
+		v = x
+		if n.Mode == highmir.ModeWrap || a == 0 { v = anyRange() } else { r.narrow(a, lim); r.follow(i, a, Range{}); return }
+	} else { v = anyRange() }
+	r.set(i, v)
+}
+
+func narrower(a Range, b Range) bool { if b.Hi == Infinite || b.Lo <= -Infinite { return true }; return up(a.Hi, -a.Lo) <= up(b.Hi, -b.Lo) }
+
+// slice gives length and capacity of A[lo:hi:max] and adds the checks.
+func (r *Ranges) slice(g const *highmir.Graph, n const *highmir.Node) {
+	ty := g.TypeOf(n.A)
+	lo := r.part(g.Args[n.ArgStart], 0)
+	hi := r.part(g.Args[n.ArgStart+1], 0)
+	max := hi
+	if n.ArgCount == 3 { max = r.part(g.Args[n.ArgStart+2], 0) }
+	var end Range = anyRange()
+	var endLeaf u32 = 0
+	if g.KindOf(ty) == highmir.TKPtr { end = just(i64(g.Types[g.Unfold(g.Types[ty].Elem)].Len)) } else { endLeaf = r.part(n.A, g.Leaves(ty)-1); end = r.of(endLeaf) }
+	if endLeaf != 0 { r.less(max, endLeaf, false) } else if end.Hi != Infinite { r.narrow(max, Range{Lo: 0, Hi: end.Hi}) }
+	if n.ArgCount == 3 { r.less(hi, max, false) }
+	r.less(lo, hi, false)
+	if r.dead || r.b(n.Dst) == 0 { return }
+	k := g.Leaves(g.TypeOf(n.Dst))
+	r.minusOf(r.b(n.Dst)+1, hi, lo)
+	if k == 3 { r.minusOf(r.b(n.Dst)+2, max, lo) }
+}
+
+// minusOf: leaf i = a - b, which is not below 0.
+func (r *Ranges) minusOf(i u32, a u32, b u32) {
+	y := r.of(b)
+	d := r.distance(a, b)
+	if y.Hi != Infinite && y.Lo > -Infinite && a != 0 { r.follow(i, a, minus(y)) } else { r.set(i, d) }
+	r.own[i] = cut(cut(r.own[i], Range{Lo: 0, Hi: Infinite}), shift(r.alone(a).own, minus(y)))
+	if a != 0 && b != 0 { if k := r.over(b, a); k > 0 { r.own[i] = cut(r.own[i], Range{Lo: k, Hi: Infinite}) } }
+	if empty(r.own[i]) { r.own[i] = Range{Lo: 0, Hi: Infinite} }
+}
+
+func (r *Ranges) index(g const *highmir.Graph, i u32, size Range) {
+	k := r.part(i, 0)
+	r.narrow(k, Range{Lo: 0, Hi: up(size.Hi, -1)})
+}
+
+func (r *Ranges) call(g const *highmir.Graph, x const *Analysis, n const *highmir.Node, id u32) bool {
+	if n.Op == highmir.NCallInd {
+		some := x.Rel.May(RTarget, id, AnyFunc, 0)
+		for k := u32(0); k < g.FuncCount; k++ {
+			if !x.target(id, k) { continue }
+			if g.Funcs[k].Extern { some = true; continue }
+			c := r.shared(g, k)
+			r.reach(g, n, id, c)
+			if r.returns[c] { some = true }
+		}
+		r.top(g, n.Dst)
+		return some
+	}
+	f := n.Callee
+	if g.Funcs[f].Extern {
+		if n.ArgCount > 0 { r.tell(id, r.of(r.part(g.Args[n.ArgStart+n.ArgCount-1], 0))) }
+		r.top(g, n.Dst)
+		// A primitive that ends the program does not come back.
+		return (g.Funcs[f].Effects & highmir.EffExit) == 0
+	}
+	var c u32 = 0
+	at := r.state(id)
+	if r.again[f] || r.cost[f] > cloneCost { c = r.shared(g, f) } else {
+		if r.clone[at] == 0 {
+			// Keep room for the functions without a copy.
+			if usize(r.leafN) > maxLeaves/2 || usize(r.ctxN) > maxCtx/2 || usize(r.nodeN) > maxStates/2 || usize(r.baseN) > maxBases/2 { r.clone[at] = r.shared(g, f) + 1 } else { r.clone[at] = r.context(g, f) + 1 }
+		}
+		c = r.clone[at] - 1
+	}
+	if r.full { return false }
+	r.reach(g, n, id, c)
+	if !r.returns[c] { return false }
+	if b := r.b(n.Dst); b != 0 {
+		for k := u32(0); k < g.Leaves(g.TypeOf(n.Dst)); k++ { if r.result[c] == 0 { r.set(b+k, anyRange()) } else { r.follow(b+k, r.result[c]+k, Range{}) } }
+	}
+	return true
+}
+
+func (r *Ranges) reach(g const *highmir.Graph, n const *highmir.Node, id u32, c u32) {
+	if !r.entered[c] { r.entered[c] = true; r.changed = true }
+	if r.callN >= maxCallEdges { r.full = true; return }
+	r.calls[r.callN] = callEdge{from: r.ctx, to: c, node: r.state(id)}
+	r.callN++
+	f := r.ctxFn[c]
+	for k := u32(0); k < g.Funcs[f].ParamCount && k < n.ArgCount; k++ {
+		v := g.Param(f, k)
+		r.give(g, g.TypeOf(v), r.baseIn(c, v), g.Args[n.ArgStart+k], id, false)
+	}
+}
+
+// shared is the context of all calls of `f` without an own one.
+func (r *Ranges) shared(g const *highmir.Graph, f u32) u32 {
+	if r.mainCtx[f] == 0 { r.mainCtx[f] = r.context(g, f) + 1 }
+	return r.mainCtx[f] - 1
+}
+
+func (r *Ranges) context(g const *highmir.Graph, f u32) u32 {
+	if usize(r.ctxN) >= maxCtx || usize(r.baseN)+usize(r.valCnt[f])+1 > maxBases || usize(r.nodeN)+usize(r.nodeCnt[f])+1 > maxStates { r.full = true; return 0 }
+	c := r.ctxN
+	r.ctxN++
+	r.ctxFn[c] = f
+	r.ctxVals[c] = r.baseN
+	r.ctxNodes[c] = r.nodeN
+	r.entered[c] = false
+	r.returns[c] = false
+	r.runs[c] = 0
+	for i := u32(0); i <= r.nodeCnt[f]; i++ { r.clean(r.nodeN + i); r.clone[r.nodeN+i] = 0; r.nodeUnion[r.nodeN+i] = 0; r.ctxOf[r.nodeN+i] = c }
+	r.nodeN += r.nodeCnt[f] + 1
+	for i := u32(0); i < r.valCnt[f]; i++ {
+		v := r.valList[r.valFrom[f]+i]
+		b := r.leaves(g, g.TypeOf(v))
+		r.base[r.baseN+1+i] = b
+		if b != 0 { for j := u32(0); j < g.Leaves(g.TypeOf(v)); j++ { r.valueOf[b+j] = v } }
+	}
+	r.baseN += r.valCnt[f] + 1
+	for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
+		v := g.Param(f, k)
+		b := r.baseIn(c, v)
+		if b != 0 { for j := u32(0); j < g.Leaves(g.TypeOf(v)); j++ { r.cell(b+j, cellOwn, homeProgram, 0) } } // a recursive call takes a parameter to the next one
+	}
+	r.result[c] = r.leaves(g, g.Funcs[f].Result)
+	if r.result[c] != 0 { for k := u32(0); k < g.Leaves(g.Funcs[f].Result); k++ { r.cell(r.result[c]+k, cellShared, homeProgram, 0) } }
+	return c
+}
+
+func (r *Ranges) wildAt(g const *highmir.Graph, x const *Analysis, v u32) {
+	if v == 0 || !g.HasPointer(g.TypeOf(v)) { return }
+	first, count := r.objects(x, v)
+	for q := u32(0); q < count; q++ { r.wild[r.pts[first+q]] = true }
+}
+
+func (r *Ranges) clean(at u32) {
+	r.ran[at] = false
+	r.tight[at] = 0
+	r.loopOf[at] = 0
+	r.backs[at] = 0
+	r.measure[at] = 0
+	r.upward[at] = false
+	r.step[at] = 0
+	r.breaks[at] = false
+	r.nexts[at] = false
+}
+
+func (r *Ranges) branch(g const *highmir.Graph, x const *Analysis, n const *highmir.Node, id u32, loop u32, depth u32) bool decreases(depth) {
+	if depth == 0 { r.full = true; return false }
+	c := r.of(r.part(n.A, 0))
+	if q := &g.Nodes[g.Values[n.A].Def]; q.Dst == n.A && q.Op == highmir.NUle {
+		a := r.of(r.part(q.A, 0)).Hi
+		b := r.of(r.part(q.B, 0)).Lo
+		was := r.limit[id]
+		if was.Known { a = wider(a, was.A); b = -wider(-b, -was.B) }
+		r.limit[id] = Guard{Known: true, A: a, B: b}
+	}
+	var a ends
+	var b ends
+	mark := r.undoN
+	if c.Hi != 0 {
+		r.assume(g, n.A, true, 12)
+		if !r.dead { r.walk(g, x, n.Then, loop, depth-1, &a) }
+		r.forget(mark)
+	}
+	if c.Lo != 1 {
+		r.assume(g, n.A, false, 12)
+		if !r.dead { r.walk(g, x, n.Else, loop, depth-1, &b) }
+		r.forget(mark)
+	}
+	if !a.yields && !b.yields { return false }
+	if !b.yields { r.assume(g, n.A, true, 12) } else if !a.yields { r.assume(g, n.A, false, 12) }
+	if r.b(n.Dst) == 0 { return !r.dead }
+	first := r.b(n.Dst)
+	for k := u32(0); k < g.Leaves(g.TypeOf(n.Dst)); k++ {
+		i := first + k
+		r.cond[i] = 0
+		if a.yields && b.yields { r.cond[i] = n.A; r.ifYes[i] = r.full1(a.v[k]); r.ifNo[i] = r.full1(b.v[k]) }
+		if !b.yields && r.kind[i] == cellNo { r.same(i, a.v[k]); continue }
+		if !a.yields && r.kind[i] == cellNo { r.same(i, b.v[k]); continue }
+		p := a.v[k]
+		q := b.v[k]
+		if a.yields && b.yields && r.kind[i] == cellNo && p.org == q.org {
+			if q.dlo < p.dlo { p.dlo = q.dlo }
+			if q.dhi > p.dhi { p.dhi = q.dhi }
+			p.own = cover(p.own, q.own)
+			r.same(i, p)
+			continue
+		}
+		r.src[i] = 0
+		r.turn[i] = 0
+		r.deep[i] = 0
+		r.own[i] = r.lim[i]
+		r.cell(i, cellOwn, r.ctx, loop)
+		if a.yields { r.comes(i, p, id, false); r.opens(i, r.full1(p)) }
+		if b.yields { r.comes(i, q, id, false); r.opens(i, r.full1(q)) }
+	}
+	return !r.dead
+}
+
+func (r *Ranges) loop(g const *highmir.Graph, x const *Analysis, n const *highmir.Node, id u32, loop u32, depth u32) bool decreases(depth) {
+	if depth == 0 { r.full = true; return false }
+	f := r.ctx
+	for k := u32(0); k < n.ArgCount; k++ {
+		c := g.Args[n.ArgStart+n.ArgCount+k]
+		from := g.Args[n.ArgStart+k]
+		if r.b(c) == 0 { continue }
+		for j := u32(0); j < g.Leaves(g.TypeOf(c)); j++ {
+			i := r.b(c) + j
+			r.cell(i, cellOwn, f, id)
+			r.own[i] = r.lim[i]
+			t := taken{own: anyRange()}
+			if r.b(from) != 0 { t = r.alone(r.b(from) + j) }
+			r.comes(i, t, id, false)
+			r.first[i] = r.full1(t)
+			r.opens(i, r.first[i])
+			r.minUp[i] = Infinite
+			r.maxUp[i] = -Infinite
+			r.at[i] = Range{Lo: 1, Hi: 0}
+			r.odd[i] = false
+		}
+	}
+	if b := r.b(n.Dst); b != 0 { for k := u32(0); k < g.Leaves(g.TypeOf(n.Dst)); k++ { r.cell(b+k, cellOwn, f, loop); r.own[b+k] = r.lim[b+k]; r.src[b+k] = 0 } }
+	mark := r.undoN
+	var out ends
+	r.breaks[r.state(id)] = false
+	r.nexts[r.state(id)] = false
+	r.walk(g, x, n.Then, id, depth-1, &out)
+	r.forget(mark)
+	// The number of repetitions
+	var best u64 = Endless
+	var by u32 = 0
+	upward := false
+	var step i64 = 0
+	if !r.nexts[r.state(id)] { best = 0 } else {
+		for k := u32(0); k < n.ArgCount; k++ {
+			i := r.b(g.Args[n.ArgStart+n.ArgCount+k])
+			if i == 0 || !highmir.IsInt(g.Erase(g.TypeOf(g.Args[n.ArgStart+n.ArgCount+k]))) || r.odd[i] && !r.grows[i] { continue }
+			if r.odd[i] { r.minUp[i] = 1 }
+			if r.minUp[i] >= 1 && r.minUp[i] != Infinite {
+				if c := between(r.first[i].Lo, r.at[i].Hi, r.minUp[i]); c < best || by == 0 { best = c; by = i; upward = true; step = r.minUp[i] }
+			} else if r.maxUp[i] <= -1 && r.maxUp[i] > -Infinite {
+				if c := between(r.at[i].Lo, r.first[i].Hi, -r.maxUp[i]); c < best || by == 0 { best = c; by = i; upward = false; step = -r.maxUp[i] }
+			}
+		}
+	}
+	best = least(best, r.solved[id])
+	if r.backs[r.state(id)] != best || r.measure[r.state(id)] != by || r.step[r.state(id)] != step || r.upward[r.state(id)] != upward {
+		r.changed = true
+		r.backs[r.state(id)] = best
+		r.measure[r.state(id)] = by
+		r.step[r.state(id)] = step
+		r.upward[r.state(id)] = upward
+	}
+	return r.breaks[r.state(id)]
+}
+
+// walk goes through a region in the order of execution. It stops where nothing can continue.
+func (r *Ranges) walk(g const *highmir.Graph, x const *Analysis, region u32, loop u32, depth u32, out *ends) decreases(depth) {
+	if depth == 0 { r.full = true; return }
+	id := g.Regions[region].First
+	for at := u32(0); at < g.NodeCount && id != 0 && !r.full; at++ {
+		n := &g.Nodes[id]
+		op := n.Op
+		r.newsN = 0
+		if !r.ready(g, n.A) || !r.ready(g, n.B) || !r.ready(g, n.C) { return }
+		if op != highmir.NLoop { for k := u32(0); k < n.ArgCount; k++ { if !r.ready(g, g.Args[n.ArgStart+k]) { return } } } else { for k := u32(0); k < n.ArgCount; k++ { if !r.ready(g, g.Args[n.ArgStart+k]) { return } } }
+		at0 := r.state(id)
+		r.nodeOf[at0] = id
+		if !r.ran[at0] { r.ran[at0] = true; r.changed = true }
+		r.seen[id] = true
+		r.loopOf[at0] = r.state(loop)
+		r.tight[at0] = r.timesHere(loop)
+		if op == highmir.NYield { r.yieldOf(g, n.A, out); return }
+		if op == highmir.NRet {
+			if !r.returns[r.ctx] { r.returns[r.ctx] = true; r.changed = true }
+			if n.A != 0 { r.give(g, g.Funcs[r.ctxFn[r.ctx]].Result, r.result[r.ctx], n.A, id, false) }
+			return
+		}
+		if op == highmir.NBreak {
+			r.breaks[r.state(loop)] = true
+			if d := g.Nodes[loop].Dst; d != 0 && r.b(d) != 0 {
+				for k := u32(0); k < g.Leaves(g.TypeOf(d)); k++ {
+					t := taken{own: anyRange()}
+					if r.b(n.A) != 0 { t = r.alone(r.b(n.A) + k) }
+					r.comes(r.b(d)+k, t, loop, false)
+					r.opens(r.b(d)+k, r.full1(t))
+				}
+			}
+			return
+		}
+		if op == highmir.NNext {
+			r.nexts[r.state(loop)] = true
+			l := &g.Nodes[loop]
+			for k := u32(0); k < n.ArgCount; k++ {
+				c := g.Args[l.ArgStart+l.ArgCount+k]
+				v := g.Args[n.ArgStart+k]
+				if r.b(c) == 0 { continue }
+				r.give(g, g.TypeOf(c), r.b(c), v, id, true)
+				i := r.b(c)
+				t := taken{own: anyRange()}
+				if r.b(v) != 0 { t = r.alone(r.b(v)) }
+				if t.org != i { r.odd[i] = true }
+				if t.dlo < r.minUp[i] { r.minUp[i] = t.dlo }
+				if t.dhi > r.maxUp[i] { r.maxUp[i] = t.dhi }
+				r.at[i] = cover(r.at[i], r.of(i))
+			}
+			return
+		}
+		if op == highmir.NIf { if !r.branch(g, x, n, id, loop, depth-1) { return } } else if op == highmir.NLoop { if !r.loop(g, x, n, id, loop, depth-1) { return } } else if op == highmir.NCall || op == highmir.NCallInd { if !r.call(g, x, n, id) { return } } else { r.plain(g, x, n, id) }
+		if r.dead { return }
+		id = n.Next
+	}
+}
+
+func (r *Ranges) plain(g const *highmir.Graph, x const *Analysis, n const *highmir.Node, id u32) {
+	op := n.Op
+	d := r.b(n.Dst)
+	ty := g.TypeOf(n.Dst)
+	if op == highmir.NConst {
+		k := n.Const()
+		t := g.Erase(ty)
+		if highmir.IsInt(t) && highmir.IsSigned(t) || k < u64(Infinite) { r.set(d, just(i64(k))) } else { r.set(d, Range{Lo: Infinite - 1, Hi: Infinite}) }
+		if i64(k) <= -Infinite { r.set(d, Range{Lo: -Infinite, Hi: -Infinite}) }
+	} else if op >= highmir.NUlt && op <= highmir.NNe || op == highmir.NSlt || op == highmir.NSle {
+		if highmir.IsInt(g.Erase(g.TypeOf(n.A))) || g.Erase(g.TypeOf(n.A)) == highmir.TBool { r.set(d, r.compared(op, r.part(n.A, 0), r.part(n.B, 0))) } else { r.set(d, anyRange()) }
+	} else if op == highmir.NAnd || op == highmir.NOr {
+		a := r.of(r.part(n.A, 0))
+		b := r.of(r.part(n.B, 0))
+		v := Range{Lo: 0, Hi: 1}
+		if op == highmir.NAnd { if a.Hi == 0 || b.Hi == 0 { v = just(0) } else if a.Lo == 1 && b.Lo == 1 { v = just(1) } } else { if a.Lo == 1 || b.Lo == 1 { v = just(1) } else if a.Hi == 0 && b.Hi == 0 { v = just(0) } }
+		r.set(d, v)
+	} else if op == highmir.NNot {
+		a := r.of(r.part(n.A, 0))
+		r.set(d, Range{Lo: 1 - a.Hi, Hi: 1 - a.Lo})
+	} else if op == highmir.NAdd || op == highmir.NSub || op == highmir.NMul || op == highmir.NDiv || op == highmir.NRem || op >= highmir.NBand && op <= highmir.NConv { r.number(g, n) } else if op == highmir.NRefine { r.copyOf(g, n.Dst, n.A, 0) } else if op == highmir.NField {
+		r.copyOf(g, n.Dst, n.A, g.LeafAt(g.TypeOf(n.A), n.Imm))
+	} else if op == highmir.NMake {
+		if d == 0 { return }
+		at := u32(0)
+		for k := u32(0); k < n.ArgCount; k++ {
+			v := g.Args[n.ArgStart+k]
+			m := g.Leaves(g.TypeOf(v))
+			for j := u32(0); j < m; j++ { if r.b(v) != 0 { r.follow(d+at+j, r.b(v)+j, Range{}) } else { r.set(d+at+j, anyRange()) } }
+			at += m
+		}
+	} else if op == highmir.NWith {
+		if d == 0 { return }
+		at := g.LeafAt(ty, n.Imm)
+		m := g.Leaves(g.TypeOf(n.B))
+		r.copyOf(g, n.Dst, n.A, 0)
+		for j := u32(0); j < m; j++ { if r.b(n.B) != 0 { r.follow(d+at+j, r.b(n.B)+j, Range{}) } else { r.set(d+at+j, anyRange()) } }
+	} else if op == highmir.NZero { if d != 0 { for k := u32(0); k < g.Leaves(ty); k++ { r.set(d+k, just(0)) } } } else if op == highmir.NElem || op == highmir.NRead {
+		// The length of a text is a part of it, the length of an array is in its type.
+		if g.KindOf(g.TypeOf(n.A)) == highmir.TKStr { r.less(r.part(n.B, 0), r.part(n.A, 1), true); r.index(g, n.B, anyRange()) } else { r.index(g, n.B, just(i64(g.Types[g.TypeOf(n.A)].Len))) }
+		r.top(g, n.Dst)
+	} else if op == highmir.NText { r.top(g, n.Dst); r.set(r.part(n.Dst, 1), just(i64(n.High))) } else if op == highmir.NNewSlice {
+		r.top(g, n.Dst)
+		r.less(r.part(n.A, 0), r.part(n.B, 0), false)
+		if d != 0 { r.follow(d+1, r.part(n.A, 0), Range{}); r.follow(d+2, r.part(n.B, 0), Range{}) }
+		r.tell(id, r.of(r.part(n.B, 0)))
+		r.endless(id, r.part(n.B, 0))
+		r.zeroed(x, id)
+	} else if op == highmir.NNew { if !setsAll(g, id) { r.zeroed(x, id) } } else if op == highmir.NConcat {
+		r.top(g, n.Dst)
+		// The longest part can be what earlier rounds of a loop made; the others are the distance.
+		longest := u32(0)
+		var most1 i64 = -1
+		for k := u32(0); k < n.ArgCount; k++ { if h := r.of(r.part(g.Args[n.ArgStart+k], 1)).Hi; h > most1 { most1 = h; longest = k } }
+		rest := just(0)
+		for k := u32(0); k < n.ArgCount; k++ { if k != longest { rest = shift(rest, cut(r.of(r.part(g.Args[n.ArgStart+k], 1)), Range{Lo: 0, Hi: Infinite})) } }
+		from := r.part(g.Args[n.ArgStart+longest], 1)
+		v := shift(cut(r.of(from), Range{Lo: 0, Hi: Infinite}), rest)
+		r.tell(id, v)
+		r.endless(id, from)
+		if rest.Hi != Infinite && from != 0 { r.follow(r.part(n.Dst, 1), from, rest) } else { r.set(r.part(n.Dst, 1), v) }
+		r.unknownBytes(x, id)
+	} else if op == highmir.NStrOf || op == highmir.NBytesOf {
+		r.top(g, n.Dst)
+		if d != 0 { r.follow(d+1, r.part(n.A, 1), Range{}) }
+		if d != 0 && op == highmir.NBytesOf { r.follow(d+2, r.part(n.A, 1), Range{}) }
+		r.tell(id, r.of(r.part(n.A, 1)))
+		r.endless(id, r.part(n.A, 1))
+		r.unknownBytes(x, id)
+	} else if op == highmir.NSlice { r.top(g, n.Dst); r.slice(g, n) } else if op == highmir.NAddr {
+		at := g.TypeOf(n.A)
+		from := u32(0)
+		if g.KindOf(at) != highmir.TKPtr { r.less(r.part(g.Args[n.ArgStart], 0), r.part(n.A, 1), true); r.narrow(r.part(g.Args[n.ArgStart], 0), Range{Lo: 0, Hi: Infinite}); from = 1 }
+		r.steps(g, n, from, g.Types[at].Elem)
+	} else if op == highmir.NVarAddr { r.steps(g, n, 0, g.Statics[n.Imm].Type) } else if op == highmir.NLoad {
+		if d == 0 { return }
+		last := g.Nodes[g.Values[n.A].Def]
+		if last.Dst != n.A { last = highmir.Node{} }
+		for k := u32(0); k < g.Leaves(ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.read(g, x, id, d+k, k, r.keyOf(g, ty, k, &last), n.A, 0) } else { r.set(d+k, anyRange()) } }
+	} else if op == highmir.NStore {
+		last := g.Nodes[g.Values[n.A].Def]
+		if last.Dst != n.A { last = highmir.Node{} }
+		r.stores(g, x, n.B, id, &last, n.A, 0)
+	} else if op == highmir.NVarGet && d != 0 && r.memory && r.isTable(g, n) { r.look(g, x, n, d) } else if op == highmir.NVarGet { if d != 0 { for k := u32(0); k < g.Leaves(ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.read(g, x, id, d+k, k, r.keyOf(g, ty, k, n), 0, r.objectOfVar(x, n.Imm)) } else { r.set(d+k, anyRange()) } } } } else if op == highmir.NVarSet && r.memory && r.isTable(g, n) && g.IsConst(g.Args[n.ArgStart]) { r.enter(g, x, n, id) } else if op == highmir.NVarSet { r.stores(g, x, n.A, id, n, 0, r.objectOfVar(x, n.Imm)) } else if op == highmir.NCopy {
+		v := cut(r.of(r.part(n.A, 1)), Range{Lo: 0, Hi: Infinite})
+		w := cut(r.of(r.part(n.B, 1)), Range{Lo: 0, Hi: Infinite})
+		if w.Lo < v.Lo { v.Lo = w.Lo }
+		if w.Hi < v.Hi { v.Hi = w.Hi }
+		r.set(d, v)
+		if !r.memory { return }
+		if g.KindOf(g.TypeOf(n.B)) == highmir.TKStr { r.write(g, x, id, keyAny, n.A, 0, taken{own: Range{Lo: 0, Hi: 255}}); return }
+		first, count := r.objects(x, n.B)
+		for q := u32(0); q < count; q++ {
+			o := r.pts[first+q]
+			for part := u32(0); part < 3; part++ {
+				if o == 0 || r.isWild(x, o) { r.write(g, x, id, keyAny+part, n.A, 0, taken{own: anyRange()}); continue }
+				c := r.memCell(o, keyAll+part)
+				r.touch(c, o)
+				r.write(g, x, id, keyAny+part, n.A, 0, taken{org: c, own: anyRange()})
+			}
+		}
+	} else { r.top(g, n.Dst) }
+}
+
+// isTable: a part of a variable that is an array of numbers. Each element has its own cell.
+func (r const *Ranges) isTable(g const *highmir.Graph, n const *highmir.Node) bool {
+	t := g.Types[g.Unfold(g.Statics[n.Imm].Type)]
+	return n.ArgCount == 1 && (t.Kind == highmir.TKArray || t.Kind == highmir.TKVec) && t.Len <= maxTable && highmir.IsInt(g.Erase(g.Unfold(t.Elem)))
+}
+
+// enter writes an element with a known number.
+func (r *Ranges) enter(g const *highmir.Graph, x const *Analysis, n const *highmir.Node, id u32) {
+	k, _ := g.Number(g.Args[n.ArgStart])
+	t := taken{own: anyRange()}
+	if r.b(n.A) != 0 { t = r.alone(r.b(n.A)) }
+	if k < u64(maxTable) { r.write(g, x, id, keyTable+u32(k), 0, r.objectOfVar(x, n.Imm), t) }
+}
+
+// look reads an element whose number has a range.
+func (r *Ranges) look(g const *highmir.Graph, x const *Analysis, n const *highmir.Node, to u32) {
+	i := g.Args[n.ArgStart]
+	r.index(g, i, just(i64(g.Types[g.Unfold(g.Statics[n.Imm].Type)].Len)))
+	if r.dead { return }
+	obj := r.objectOfVar(x, n.Imm)
+	if r.isWild(x, obj) { r.set(to, anyRange()); return }
+	at := r.of(r.part(i, 0))
+	out := Range{Lo: 1, Hi: 0}
+	for k := at.Lo; k <= at.Hi && k < i64(maxTable) && k >= 0; k++ {
+		c := r.memCell(obj, keyTable+u32(k))
+		r.touch(c, obj)
+		out = cover(out, r.cells[c])
+	}
+	r.set(to, out)
+}
+
+func (r *Ranges) stores(g const *highmir.Graph, x const *Analysis, v u32, id u32, last const *highmir.Node, p u32, obj u32) {
+	ty := g.TypeOf(v)
+	if r.b(v) == 0 { for k := u32(0); k < 3; k++ { r.write(g, x, id, keyAny+k, p, obj, taken{own: anyRange()}) }; return }
+	for k := u32(0); k < g.Leaves(ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.write(g, x, id, r.keyOf(g, ty, k, last), p, obj, r.alone(r.b(v)+k)) } }
+}
+
+func isNumber(g const *highmir.Graph, ty u32) bool { ty = g.Erase(g.Unfold(ty)); return highmir.IsInt(ty) || ty == highmir.TBool }
+
+func (r *Ranges) endless(id u32, leaf u32) { if r.of(leaf).Hi == Infinite || r.of(leaf).Hi > narrowTop { r.source[id] = leaf } }
+
+func (r *Ranges) zeroed(x const *Analysis, id u32) {
+	o := x.Rel.ObjectOf(id)
+	if usize(o) < MaxObjects && !r.zero[o] { r.zero[o] = true; r.changed = true }
+}
+
+func (r *Ranges) unknownBytes(x const *Analysis, id u32) {
+	o := x.Rel.ObjectOf(id)
+	if r.memory && o != 0 { r.comes(r.memCell(o, keyAny), taken{own: Range{Lo: 0, Hi: 255}}, id, false) }
+}
+
+// steps checks the indexes of a path.
+func (r *Ranges) steps(g const *highmir.Graph, n const *highmir.Node, from u32, ty u32) {
+	for k := from; k < n.ArgCount; k++ {
+		ty = g.Unfold(ty)
+		t := g.Types[ty]
+		i := g.Args[n.ArgStart+k]
+		if t.Kind == highmir.TKStruct {
+			at, known := g.Number(i)
+			if !known || at >= u64(t.Len) { return }
+			ty = g.PartType(ty, u32(at))
+			continue
+		}
+		r.index(g, i, just(i64(t.Len)))
+		ty = t.Elem
+	}
+}
+
+// Solve
+
+func (r *Ranges) groups() bool {
+	for i := u32(0); i < r.leafN; i++ { r.num[i] = 0; r.low[i] = 0; r.onStack[i] = false; r.group[i] = 0; r.iter[i] = 0; r.found[i] = Range{Lo: 1, Hi: 0} }
+	r.listN = 0
+	var clock u32 = 0
+	var top usize = 0
+	for s := u32(1); s < r.leafN; s++ {
+		if r.kind[s] == cellNo || r.num[s] != 0 { continue }
+		var deep usize = 1
+		r.frames[0] = s
+		for step := usize(0); step < 8*maxInputs && deep > 0; step++ {
+			v := r.frames[deep-1]
+			if r.num[v] == 0 {
+				clock++
+				r.num[v] = clock
+				r.low[v] = clock
+				if top >= maxLeaves { return false }
+				r.stack[top] = v
+				top++
+				r.onStack[v] = true
+				r.iter[v] = r.head[v]
+			}
+			e := r.iter[v]
+			if e != 0 {
+				r.iter[v] = r.link[e-1]
+				w := r.inputs[e-1].org
+				if w == 0 { continue }
+				if r.num[w] == 0 { if deep >= maxLeaves { return false }; r.frames[deep] = w; deep++ } else if r.onStack[w] && r.num[w] < r.low[v] { r.low[v] = r.num[w] }
+				continue
+			}
+			deep--
+			if deep > 0 { p := r.frames[deep-1]; if r.low[v] < r.low[p] { r.low[p] = r.low[v] } }
+			if r.low[v] != r.num[v] { continue }
+			first := r.listN
+			for q := usize(0); q < maxLeaves && top > 0; q++ {
+				top--
+				w := r.stack[top]
+				r.onStack[w] = false
+				r.group[w] = v
+				r.list[r.listN] = w
+				r.listN++
+				if w == v { break }
+			}
+			r.settle(v, first, r.listN)
+		}
+		if deep > 0 { return false }
+	}
+	return true
+}
+
+// rises: a carried value that comes back through other cells is larger each time. Every edge of its
+// group goes up or stays, each way around has a step up, and nothing else comes into the other cells.
+func (r *Ranges) rises() {
+	for i := u32(1); i < r.leafN; i++ {
+		if r.kind[i] != cellOwn || !r.odd[i] { continue }
+		now := r.around(i)
+		if now != r.grows[i] { r.grows[i] = now; r.changed = true }
+	}
+}
+
+func (r *Ranges) around(i u32) bool {
+	// A walk from the cell over the edges without a step up must not come back.
+	n := usize(1)
+	r.stack[0] = i
+	r.onStack[i] = true
+	ok := true
+	some := false
+	for at := usize(0); at < n && at < maxLeaves && ok; at++ {
+		c := r.stack[at]
+		e := r.head[c]
+		for s := usize(0); s < maxInputs && e != 0 && ok; s++ {
+			q := &r.inputs[e-1]
+			e = r.link[e-1]
+			if q.org == 0 || r.group[q.org] != r.group[i] { if c != i || q.next { ok = false }; continue }
+			some = true
+			if q.dlo < 0 { ok = false } else if q.dlo == 0 {
+				if q.org == i { ok = false } else if !r.onStack[q.org] && n < maxLeaves { r.onStack[q.org] = true; r.stack[n] = q.org; n++ }
+			}
+		}
+		// The cells before a step up matter too: their values must come from this one.
+		e = r.head[c]
+		for s := usize(0); s < maxInputs && e != 0 && ok; s++ {
+			q := &r.inputs[e-1]
+			e = r.link[e-1]
+			if q.org != 0 && q.org != i && r.group[q.org] == r.group[i] && q.dlo > 0 && r.foreign(q.org, i) { ok = false }
+		}
+	}
+	for at := usize(0); at < n && at < maxLeaves; at++ { r.onStack[r.stack[at]] = false }
+	return ok && some
+}
+
+// foreign: some cell of the group apart from `i` has an input from outside, or one that goes down.
+func (r const *Ranges) foreign(c u32, i u32) bool {
+	for k := u32(1); k < r.leafN; k++ {
+		if r.kind[k] == cellNo || k == i || r.group[k] != r.group[i] { continue }
+		e := r.head[k]
+		for s := usize(0); s < maxInputs && e != 0; s++ {
+			q := &r.inputs[e-1]
+			e = r.link[e-1]
+			if q.org == 0 || r.group[q.org] != r.group[i] || q.dlo < 0 { return true }
+		}
+	}
+	return false
+}
+
+// common is the innermost loop around both places, 0 = the body of the function.
+func (r const *Ranges) common(a u32, b u32) u32 {
+	for s := u32(0); s < depthLimit && a != 0; s++ {
+		c := b
+		for t := u32(0); t < depthLimit && c != 0; t++ { if c == a { return a }; c = r.loopOf[c] }
+		a = r.loopOf[a]
+	}
+	return 0
+}
+
+// settle finds the range of one group; everything outside that it depends on is found.
+func (r *Ranges) settle(v u32, from usize, to usize) {
+	home := r.home[v]
+	loop := r.inLoop[v]
+	if r.kind[v] != cellOwn { home = homeProgram }
+	for i := from; i < to; i++ {
+		c := r.list[i]
+		if r.kind[c] != cellOwn || r.home[c] != home { home = homeProgram }
+		loop = r.common(loop, r.inLoop[c])
+	}
+	if home == homeProgram { loop = 0 }
+	out := Range{Lo: 1, Hi: 0}
+	var more i64 = 0
+	var less i64 = 0
+	var high i64 = -Infinite
+	var rest i64 = 0
+	var deep i64 = -Infinite
+	var fall i64 = 0
+	for i := from; i < to; i++ {
+		e := r.head[r.list[i]]
+		for s := usize(0); s < maxInputs && e != 0; s++ {
+			q := &r.inputs[e-1]
+			e = r.link[e-1]
+			if q.org == 0 { out = cover(out, q.own); continue }
+			d := Range{Lo: q.dlo, Hi: q.dhi}
+			if r.group[q.org] != v {
+				// A parameter of the root has a range without inputs.
+				c := r.found[q.org]
+				if !r.back || empty(c) { c = cover(c, r.cells[q.org]) }
+				if !empty(c) { out = cover(out, cut(q.own, shift(c, d))) }
+				continue
+			}
+			var n u64 = Endless
+			if q.dhi > 0 || q.dlo < 0 {
+				n = r.inCall(q.node, q.next, loop)
+				if home == homeProgram && q.node != 0 { n = times(n, r.runs[r.ctxOf[q.node]]) }
+			}
+			// Two answers: every growth counts, or a value with its own bound counts as it is.
+			if q.dhi > 0 {
+				k := grown(n, q.dhi)
+				more = up(more, k)
+				if q.own.Hi <= narrowTop { high = wider(high, q.own.Hi) } else { rest = up(rest, k) }
+			}
+			if q.dlo < 0 {
+				k := grown(n, -q.dlo)
+				less = up(less, k)
+				if q.own.Lo >= -narrowTop { deep = wider(deep, -q.own.Lo) } else { fall = up(fall, k) }
+			}
+		}
+	}
+	if !empty(out) {
+		a := up(out.Hi, more)
+		b := up(wider(out.Hi, high), rest)
+		if b < a { a = b }
+		c := up(-out.Lo, less)
+		d := up(wider(-out.Lo, deep), fall)
+		if d < c { c = d }
+		out = Range{Lo: -c, Hi: a}
+	}
+	for i := from; i < to; i++ { r.found[r.list[i]] = out }
+}
+
+func wider(a i64, b i64) i64 { if b > a { return b }; return a }
+
+func grown(n u64, k i64) i64 {
+	if n == 0 { return 0 }
+	if n >= u64(Infinite) { return Infinite }
+	return wideMul(i64(n), k)
+}
+
+// countRuns finds how often each context starts.
+func (r *Ranges) countRuns() {
+	for c := u32(0); c < r.ctxN; c++ { r.runs[c] = 0; if r.again[r.ctxFn[c]] { r.runs[c] = Endless } }
+	for round := u32(0); round <= r.ctxN; round++ {
+		changed := false
+		for c := u32(0); c < r.ctxN; c++ { r.sum[c] = 0 }
+		r.sum[0] = 1
+		for i := usize(0); i < r.callN; i++ { e := &r.calls[i]; r.sum[e.to] = plus(r.sum[e.to], times(r.runs[e.from], r.inCall(e.node, false, 0))) }
+		for c := u32(0); c < r.ctxN; c++ { if !r.again[r.ctxFn[c]] && r.sum[c] != r.runs[c] { r.runs[c] = r.sum[c]; changed = true } }
+		if !changed { return }
+	}
+	for c := u32(0); c < r.ctxN; c++ { r.runs[c] = Endless }
+}
+
+// order gives the values and nodes of each function their positions, and each function its size
+// with all its calls.
+func (r *Ranges) order(g const *highmir.Graph, x const *Analysis) {
+	for f := u32(0); f < g.FuncCount; f++ { r.valCnt[f] = 0; r.nodeCnt[f] = 0; r.mainCtx[f] = 0; r.again[f] = x.Rel.May(RCalls, f, f, 0) }
+	for v := u32(1); v < g.ValueCount; v++ { r.valCnt[g.Values[v].Func]++ }
+	var at u32 = 0
+	for f := u32(0); f < g.FuncCount; f++ { r.valFrom[f] = at; at += r.valCnt[f]; r.valCnt[f] = 0 }
+	r.valPos[0] = 0
+	for v := u32(1); v < g.ValueCount; v++ {
+		f := g.Values[v].Func
+		r.valList[r.valFrom[f]+r.valCnt[f]] = v
+		r.valCnt[f]++
+		r.valPos[v] = r.valCnt[f]
+	}
+	r.nodePos[0] = 0
+	for id := u32(1); id < g.NodeCount; id++ {
+		f := g.Regions[g.Nodes[id].In].Func
+		r.nodeCnt[f]++
+		r.nodePos[id] = r.nodeCnt[f]
+	}
+	for f := u32(0); f < g.FuncCount; f++ { r.cost[f] = r.nodeCnt[f] }
+	for round := u32(0); round < 64; round++ {
+		changed := false
+		for f := u32(0); f < g.FuncCount; f++ { r.sum[f] = u64(r.nodeCnt[f]) }
+		for id := u32(1); id < g.NodeCount; id++ { if n := &g.Nodes[id]; n.Op == highmir.NCall { f := g.Regions[n.In].Func; r.sum[f] = plus(r.sum[f], u64(r.cost[n.Callee])) } }
+		for f := u32(0); f < g.FuncCount; f++ { c := u32(least(r.sum[f], u64(cloneCost)+1)); if c != r.cost[f] { r.cost[f] = c; changed = true } }
+		if !changed { return }
+	}
+	for f := u32(0); f < g.FuncCount; f++ { r.cost[f] = cloneCost + 1 }
+}
+
+// Run finds the ranges for an execution of `root`. Without an answer Ok is false.
+func (r *Ranges) Run(g const *highmir.Graph, x const *Analysis, root u32) {
+	r.Ok = false
+	r.Rounds = 0
+	r.lay = x.Lay
+	if !x.Rel.Complete || x.Rel.CallsUnknown(root) { return }
+	r.leafN = 1
+	r.full = false
+	r.memN = 1
+	r.rootFrom = 0
+	r.rootTo = 0
+	r.sureN = 0
+	r.undoN = 0
+	r.memory = true
+	r.ptsUsed = 0
+	r.ctxN = 0
+	r.ctx = 0
+	r.back = false
+	r.baseN = 0
+	r.nodeN = 1
+	for v := u32(0); v < g.ValueCount; v++ { r.ptsAt[v] = 0 }
+	for i := usize(0); i < memBuckets; i++ { r.memHead[i] = 0 }
+	for o := usize(0); o < MaxObjects; o++ { r.zero[o] = false; r.wild[o] = false; r.cellAlways[o] = false }
+	for id := u32(0); id < g.NodeCount; id++ {
+		n := &g.Nodes[id]
+		r.solved[id] = Endless
+		r.note[id] = Range{Lo: 1, Hi: 0}
+		r.seen[id] = false
+		r.execs[id] = 0
+		r.loops[id] = 0
+		r.source[id] = 0
+		r.limit[id] = Guard{}
+		if id == 0 || !x.Funcs[g.Regions[n.In].Func].InScope { continue }
+		if highmir.IsTask(n.Op) || n.Op == highmir.NDatalog { return }
+		// An address from package unsafe reaches only the objects that it came from, unless it was a
+		// number between.
+		if n.Op == highmir.NIntPtr { r.memory = false } else if highmir.IsUnsafe(n.Op) { r.wildAt(g, x, n.A); r.wildAt(g, x, n.Dst) }
+		if n.Op == highmir.NCall && g.Funcs[n.Callee].Extern {
+			for k := u32(0); k < n.ArgCount; k++ { if g.HasPointer(g.TypeOf(g.Args[n.ArgStart+k])) { first, count := r.objects(x, g.Args[n.ArgStart+k]); for q := u32(0); q < count; q++ { r.wild[r.pts[first+q]] = true } } }
+		}
+	}
+	for l := u32(0); l < x.LoopCnt && !r.before; l++ { if x.Loops[l].Status == Proven { r.solved[x.Loops[l].Node] = x.Loops[l].Backs } }
+	for o := u32(0); o < x.Rel.ObjCount; o++ {
+		if x.Rel.EscapesToUnknown(o) { r.wild[o] = true }
+		r.cellAlways[o] = x.Rel.ObjKind[o] == ObjCell
+		r.zero[o] = r.cellAlways[o]
+	}
+	r.order(g, x)
+	_ = r.shared(g, root)
+	if r.full { return }
+	for k := u32(0); k < g.Funcs[root].ParamCount; k++ {
+		v := g.Param(root, k)
+		b := r.baseIn(0, v)
+		if b == 0 { continue }
+		for i := b; i < b+g.Leaves(g.TypeOf(v)); i++ { r.cells[i] = r.lim[i]; if r.rootFrom == 0 { r.rootFrom = i }; r.rootTo = i + 1 }
+	}
+	r.entered[0] = true
+	for pass := u32(0); pass <= maxPasses; pass++ {
+		stable := false
+		for round := u32(0); round < maxRounds && !stable; round++ {
+			if !r.round(g, x, root) { return }
+			for i := u32(1); i < r.leafN; i++ {
+				if r.kind[i] == cellNo || empty(r.found[i]) { continue }
+				now := cut(r.found[i], r.lim[i])
+				if empty(now) { now = r.lim[i] }
+				r.grow(i, cover(r.cells[i], now))
+			}
+			stable = !r.changed
+		}
+		if !stable { return }
+		if pass == maxPasses || !r.wide() { r.finish(g); return }
+		better := false
+		// The ranges agree with everything that can run, but some steps were too large. One more
+		// look gives ranges inside these. Then the rounds start again, and they decide.
+		r.back = true
+		for k := u32(0); k < maxBack; k++ {
+			if !r.round(g, x, root) { return }
+			same := true
+			for i := u32(1); i < r.leafN; i++ {
+				if r.kind[i] == cellNo || r.isRoot(i) { continue }
+				now := cut(r.found[i], r.lim[i])
+				if empty(now) && !empty(r.found[i]) { continue }
+				now = cut(now, r.cells[i])
+				if now.Lo != r.cells[i].Lo || now.Hi != r.cells[i].Hi { same = false }
+				r.cells[i] = now
+			}
+			if same { break }
+			better = true
+		}
+		r.back = false
+		if !better { r.finish(g); return }
+		for i := u32(1); i < r.leafN; i++ { r.moves[i] = 0 }
+		for i := u32(0); i < r.nodeN; i++ { r.clean(i) }
+		for c := u32(0); c < r.ctxN; c++ { r.entered[c] = c == 0; r.returns[c] = false }
+		for o := usize(0); o < MaxObjects; o++ { r.zero[o] = r.cellAlways[o] }
+	}
+}
+
+// finish keeps what the questions need: the most executions of each node in one context.
+func (r *Ranges) finish(g const *highmir.Graph) {
+	r.Ok = true
+	for c := u32(0); c < r.ctxN; c++ {
+		if r.entered[c] { r.ctx = c; r.countNodes(g, g.Funcs[r.ctxFn[c]].Body, depthLimit) }
+	}
+}
+
+func (r *Ranges) countNodes(g const *highmir.Graph, region u32, depth u32) decreases(depth) {
+	if depth == 0 { return }
+	id := g.Regions[region].First
+	for at := u32(0); at < g.NodeCount && id != 0; at++ {
+		n := &g.Nodes[id]
+		if n.Op == highmir.NLoop && r.ran[r.state(id)] { r.loops[id] = most(r.loops[id], r.backs[r.state(id)]) }
+		if r.ran[r.state(id)] { r.execs[id] = most(r.execs[id], r.inCall(r.state(id), false, 0)) }
+		if n.Then != 0 { r.countNodes(g, n.Then, depth-1) }
+		if n.Else != 0 { r.countNodes(g, n.Else, depth-1) }
+		id = n.Next
+	}
+}
+
+// wide: some number has no useful bound, so a second look can be better.
+func (r const *Ranges) wide() bool {
+	for i := u32(1); i < r.leafN; i++ { if r.kind[i] != cellNo && !empty(r.cells[i]) && (r.cells[i].Hi > narrowTop || r.cells[i].Lo < -narrowTop) && !r.isRoot(i) { return true } }
+	return false
+}
+
+func (r const *Ranges) isRoot(i u32) bool { return i >= r.rootFrom && i < r.rootTo }
+
+// round walks every function once and finds the ranges of all cells from what came to them.
+func (r *Ranges) round(g const *highmir.Graph, x const *Analysis, root u32) bool {
+	r.Rounds++
+	r.changed = false
+	r.inputN = 0
+	r.callN = 0
+	for id := u32(0); id < g.NodeCount; id++ { r.note[id] = Range{Lo: 1, Hi: 0}; r.seen[id] = false; r.source[id] = 0; r.limit[id] = Guard{} }
+	for c := u32(0); c < r.ctxN; c++ {
+		if !r.entered[c] { continue }
+		f := r.ctxFn[c]
+		r.ctx = c
+		r.dead = false
+		r.undoN = 0
+		r.factN = 0
+		for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
+			v := g.Param(f, k)
+			b := r.b(v)
+			if b != 0 { for j := u32(0); j < g.Leaves(g.TypeOf(v)); j++ { r.own[b+j] = r.lim[b+j] } }
+		}
+		var out ends
+		r.walk(g, x, g.Funcs[f].Body, 0, depthLimit, &out)
+		if r.full { return false }
+	}
+	r.countRuns()
+	for i := u32(0); i < r.leafN; i++ { r.head[i] = 0 }
+	for i := usize(0); i < r.inputN; i++ { r.join(i) }
+	for i := usize(1); i <= r.sureN; i++ { r.join(maxInputs - i) }
+	if r.inputN+r.sureN >= maxInputs || !r.groups() { return false }
+	if !r.back { r.rises() }
+	return true
+}
+
+func (r *Ranges) join(i usize) {
+	c := r.inputs[i].cell
+	r.link[i] = r.head[c]
+	r.head[c] = u32(i) + 1
+}
+
+// Ran: an execution can come to this node.
+func (r const *Ranges) Ran(node u32) bool { return !r.Ok || r.seen[node] }
+
+// Note is the number of elements, or of bytes of a text, that an allocation takes, and the last
+// argument of a call of outside code.
+func (r const *Ranges) Note(node u32) Range { if !r.Ok { return anyRange() }; return r.note[node] }
+
+// Ends: the loop of this node has a bound, or never runs.
+func (r const *Ranges) Ends(node u32) bool { return r.Ok && (!r.seen[node] || r.loops[node] != Endless) }
+
+// Why names what an allocation without a bound depends on. It follows the number back through the
+// cells, up to a growth that repeats without a bound or to a number that nothing limits.
+func (r const *Ranges) Why(g const *highmir.Graph, id u32) Cause {
+	out := Cause{}
+	in := g.Nodes[id].In
+	for k := u32(1); k < g.NodeCount; k++ { if n := &g.Nodes[k]; n.Op == highmir.NIf && n.Else == in && r.limit[k].Known { out.If = k } }
+	leaf := r.source[id]
+	if !r.Ok || leaf == 0 { return out }
+	t := r.alone(leaf)
+	if t.org == 0 { out.Kind = CauseValue; out.Node = r.firstOf(g, leaf); return out }
+	c := t.org
+	for step := u32(0); step < 200; step++ {
+		var outside u32 = 0
+		e := r.head[c]
+		for s := usize(0); s < maxInputs && e != 0; s++ {
+			q := &r.inputs[e-1]
+			e = r.link[e-1]
+			if q.org == 0 { if q.own.Hi > narrowTop { out.Kind = CauseValue; out.Node = r.nodeOf[q.node]; return out }; continue }
+			if r.cells[q.org].Hi <= narrowTop || q.own.Hi <= narrowTop { continue }
+			if r.group[q.org] != r.group[c] { outside = q.org; continue }
+		}
+		if outside != 0 { c = outside; continue }
+		// The number grows inside its group of cells.
+		for i := u32(1); i < r.leafN; i++ {
+			if r.kind[i] == cellNo || r.group[i] != r.group[c] { continue }
+			e = r.head[i]
+			for s := usize(0); s < maxInputs && e != 0; s++ {
+				q := &r.inputs[e-1]
+				e = r.link[e-1]
+				if q.org == 0 { if q.own.Hi > narrowTop && out.Kind == CauseNone { out.Kind = CauseValue; out.Node = r.nodeOf[q.node] }; continue }
+				if r.group[q.org] != r.group[c] { if r.cells[q.org].Hi > narrowTop && q.own.Hi > narrowTop { outside = q.org }; continue }
+				if q.dhi <= 0 || q.node == 0 { continue }
+				l := r.loopOf[q.node]
+				if q.next { if r.backs[l] == Endless { out.Kind = CauseLoop; out.Node = r.nodeOf[l]; return out } }
+				for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { out.Kind = CauseLoop; out.Node = r.nodeOf[l]; return out }; l = r.loopOf[l] }
+				if r.runs[r.ctxOf[q.node]] == Endless { out.Kind = CauseCalls; out.Node = r.nodeOf[q.node] } else if out.Kind == CauseNone { out.Kind = CauseValue; out.Node = r.nodeOf[q.node] }
+			}
+		}
+		if out.Kind != CauseNone || outside == 0 { return out }
+		c = outside
+	}
+	return out
+}
+
+// WhyOften names the loop or the function that makes an allocation run without a bound.
+func (r const *Ranges) WhyOften(g const *highmir.Graph, id u32) Cause {
+	out := Cause{}
+	if !r.Ok { return out }
+	for at := u32(1); at < r.nodeN; at++ {
+		if r.nodeOf[at] != id || !r.ran[at] { continue }
+		l := r.loopOf[at]
+		for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { return Cause{Kind: CauseLoop, Node: r.nodeOf[l]} }; l = r.loopOf[l] }
+		c := r.ctxOf[at]
+		// Up to the call that repeats.
+		for step := u32(0); step < 64 && r.runs[c] == Endless && out.Kind == CauseNone; step++ {
+			next := c
+			for i := usize(0); i < r.callN; i++ {
+				e := &r.calls[i]
+				if e.to != c { continue }
+				l = r.loopOf[e.node]
+				for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { return Cause{Kind: CauseLoop, Node: r.nodeOf[l]} }; l = r.loopOf[l] }
+				if r.again[r.ctxFn[c]] { out = Cause{Kind: CauseCalls, Node: r.nodeOf[e.node]} }
+				if r.runs[e.from] == Endless { next = e.from }
+			}
+			if next == c { break }
+			c = next
+		}
+	}
+	return out
+}
+
+// firstOf is the node of the value at the start of a chain.
+func (r const *Ranges) firstOf(g const *highmir.Graph, leaf u32) u32 {
+	for step := u8(0); step < 255 && r.src[leaf] != 0; step++ { leaf = r.src[leaf] }
+	return g.Values[r.valueOf[leaf]].Def
+}
+
+// LimitOf gives the numbers of the comparison of an `if`.
+func (r const *Ranges) LimitOf(node u32) Guard { return r.limit[node] }
+
+// InCall bounds the executions of a node in one call of its function.
+func (r const *Ranges) InCall(node u32) u64 { if !r.Ok { return Endless }; return r.execs[node] }
+
+func sayRange(out []byte, n *usize, v Range) {
+	e := [2]i64{v.Lo, v.Hi}
+	ir.BufAppendStr(out, n, " [")
+	for k := usize(0); k < 2; k++ {
+		if e[k] == Infinite { ir.BufAppendStr(out, n, "inf") } else if e[k] <= -Infinite { ir.BufAppendStr(out, n, "-inf") } else if e[k] < 0 { ir.BufAppendStr(out, n, "-"); ir.BufAppendU64(out, n, u64(-e[k])) } else { ir.BufAppendU64(out, n, u64(e[k])) }
+		if k == 0 { ir.BufAppendStr(out, n, ",") }
+	}
+	ir.BufAppendStr(out, n, "]")
+}
+
+// Show writes the parameters and the result of every context.
+func (r const *Ranges) Show(g const *highmir.Graph, out []byte) usize {
+	n := usize(0)
+	for c := u32(0); c < r.ctxN; c++ {
+		f := r.ctxFn[c]
+		if n+2000 > len(out) { return n }
+		ir.BufAppendStr(out, &n, "context ")
+		ir.BufAppendU64(out, &n, u64(c))
+		ir.BufAppendStr(out, &n, " @")
+		ir.BufAppendBytes(out, &n, g.Name(f))
+		ir.BufAppendStr(out, &n, " runs ")
+		ir.BufAppendU64(out, &n, r.runs[c])
+		for k := u32(0); k < g.Funcs[f].ParamCount && k < 8; k++ {
+			v := g.Param(f, k)
+			b := r.baseIn(c, v)
+			if b != 0 { for j := u32(0); j < g.Leaves(g.TypeOf(v)) && j < 4; j++ { sayRange(out, &n, r.cells[b+j]) } }
+			ir.BufAppendStr(out, &n, ";")
+		}
+		ir.BufAppendStr(out, &n, " ->")
+		if r.result[c] != 0 { for j := u32(0); j < g.Leaves(g.Funcs[f].Result) && j < 4; j++ { sayRange(out, &n, r.cells[r.result[c]+j]) } }
+		ir.BufAppendStr(out, &n, "\n")
+	}
+	return n
+}
+
+// ShowOne writes the ranges of all values of a context that have a bound.
+func (r const *Ranges) ShowOne(g const *highmir.Graph, c u32, out []byte) usize {
+	n := usize(0)
+	if c >= r.ctxN { return 0 }
+	f := r.ctxFn[c]
+	ir.BufAppendStr(out, &n, "values ")
+	ir.BufAppendU64(out, &n, u64(c))
+	ir.BufAppendStr(out, &n, " @")
+	ir.BufAppendBytes(out, &n, g.Name(f))
+	ir.BufAppendStr(out, &n, ":")
+	for i := u32(0); i < r.valCnt[f]; i++ {
+		v := r.valList[r.valFrom[f]+i]
+		b := r.baseIn(c, v)
+		if b == 0 { continue }
+		if n+2000 > len(out) { return n }
+		ir.BufAppendStr(out, &n, " %")
+		ir.BufAppendU64(out, &n, u64(g.Values[v].Local))
+		for j := u32(0); j < g.Leaves(g.TypeOf(v)) && j < 8; j++ {
+			sayRange(out, &n, r.of(b+j))
+			if r.kind[b+j] != cellNo { ir.BufAppendStr(out, &n, "*") }
+		}
+	}
+	ir.BufAppendStr(out, &n, "\n")
+	return n
+}

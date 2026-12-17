@@ -312,6 +312,9 @@ func (r const *Relate) May(rel u32, a u32, b u32, c u32) bool {
 
 func (r const *Relate) PointsTo(v u32, o u32) bool { return r.May(RPointsTo, v, o, 0) }
 
+// VarObject returns the object of a variable of the program, 0 = none.
+func (r const *Relate) VarObject(v u32) u32 { return r.cellObj[v] }
+
 // ObjectOf returns the object of an allocation node, 0 = none.
 func (r const *Relate) ObjectOf(node u32) u32 { return r.nodeObj[node] }
 

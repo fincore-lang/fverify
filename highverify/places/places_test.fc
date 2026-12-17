@@ -1,0 +1,92 @@
+package places_test with Globals
+
+// Places that depend on the ranges: static slots, an arena that is not open on every path, and an
+// append that never grows.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var g highmir.Graph
+var pa highmir.Parser
+var an highverify.Analysis
+var pn highverify.Planner
+var plan highmir.Plan
+var m ir.Module
+var lw highmir.Lowering
+var vm eval.VM
+var it highmir.Interp
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
+
+// @make has a direct call and one through @mid.
+const aroundArena = "func @f(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = call @mid(%0)\n  %3: slice(u8) = call @make(%2)\n  %4: ptr(u8) = addr %3[%1]\n  %5: u8 = load %4\n  ret %5\n}\n\nfunc @mid(%0: u8) -> u8 {\n  %1: u8 = const 0\n  %2: slice(u8) = call @make(%0)\n  %3: ptr(u8) = addr %2[%1]\n  %4: u8 = load %3\n  ret %4\n}\n\nfunc @make(%0: u8) -> slice(u8) {\n  %1: u8 = const 0\n  %2: usize = const 8\n  %3: slice(u8) = new_slice %2, %2\n  %4: ptr(u8) = addr %3[%1]\n  store %4, %0\n  ret %3\n}\n"
+
+const temporaryKept = "type @n = struct(ptr(@n), slice(u8))\n\nvar @kept: slice(u8)\n\nfunc @f(%0: {u8 | ule(self, 9)}) -> u8 {\n  %1: u8 = const 0\n  %2: u8 = const 1\n  %3: ptr(@n) = nil\n  %4: ptr(@n) = loop (%5: u8 = %1, %6: ptr(@n) = %3) {\n    %7: bool = ult %5, %0\n    if %7 {\n      yield\n    } else {\n      break %6\n    }\n    %8: ptr(@n) = new\n    %9: usize = convert.wrap %2\n    %10: usize = const 5\n    %11: usize = mul.wrap %9, %10\n    %12: slice(u8) = new_slice %11, %11\n    %13: ptr(u8) = addr %12[%1]\n    store %13, %5\n    %14: u8 = const 0\n    %15: ptr(ptr(@n)) = addr %8[%14]\n    store %15, %6\n    %16: u8 = const 1\n    %17: ptr(slice(u8)) = addr %8[%16]\n    store %17, %12\n    %18: u8 = add.trap %5, %2\n    next %18, %8\n  }\n  %19: bool = eq %4, %3\n  if %19 {\n    ret %1\n  } else {\n    yield\n  }\n  %20: u8 = const 1\n  %21: ptr(slice(u8)) = addr %4[%20]\n  %22: slice(u8) = load %21\n  var_set @kept, %22\n  %23: ptr(u8) = addr %22[%1]\n  %24: u8 = load %23\n  ret %24\n}\n"
+
+// @push is an append to a field. @f calls it twice, and the buffer has room for four.
+const pushes = "type @s = struct(slice(isize))\n\nfunc @push(%0: ptr(@s), %1: isize) {\n  %2: usize = const 0\n  %3: ptr(slice(isize)) = addr %0[%2]\n  %4: slice(isize) = load %3\n  %5: usize = field %4, 1\n  %6: usize = const 1\n  %7: usize = add.wrap %5, %6\n  %8: usize = field %4, 2\n  %9: bool = ule %7, %8\n  %10: slice(isize) = if %9 {\n    %11: usize = const 0\n    %12: slice(isize) = slice %4[%11, %7, %8]\n    yield %12\n  } else {\n    %13: usize = add.wrap %7, %7\n    %14: slice(isize) = new_slice %7, %13\n    %15: usize = copy %14, %4\n    yield %14\n  }\n  %16: ptr(isize) = addr %10[%5]\n  store %16, %1\n  store %3, %10\n  ret\n}\n\nfunc @f(%0: u8) -> u8 {\n  %1: usize = const 0\n  %2: usize = const ROOM\n  %3: slice(isize) = new_slice %1, %2\n  %4: ptr(@s) = new\n  %5: struct(slice(isize)) = make (%3)\n  store %4, %5\n  %6: isize = convert.wrap %0\n  call @push(%4, %6)\n  call @push(%4, %6)\n  %7: ptr(slice(isize)) = addr %4[%1]\n  %8: slice(isize) = load %7\n  %9: usize = field %8, 1\n  %10: u8 = convert.wrap %9\n  ret %10\n}\n"
+
+func plans(t *testing.T, code const []byte, root string, tg const *highverify.Target) bool {
+	if !highmir.Parse(code, &g, &pa) { t.Error(string(pa.Message())); return false }
+	f, _ := g.FindFunc(const []byte(root))
+	if !an.Run(&g, word, f, 20000) { t.Error("run"); return false }
+	if !pn.Choose(&g, &an, f, tg) { return false }
+	if !pn.Write(&g, &an, tg, &plan) || !highmir.LowerPlanned(&g, word, &plan, &m, &lw, "planned") { t.Error(lw.Error); return false }
+	for a := u64(0); a < 256; a++ {
+		args := [1]u64{a}
+		low := [1]i64{i64(a)}
+		h := it.Run(&g, word, f, args[:], 100000)
+		l := vm.Run(&m, f, low[:], 1000000)
+		ok := l.OK && u64(l.IntVal) == h.Value
+		if h.Status != highmir.RunOk { ok = h.Status == highmir.RunTrap && l.Trap && l.TrapCode == 3 }
+		if !ok { t.Error("the planned code differs from High-MIR"); return false }
+	}
+	return true
+}
+
+func placeOf(i usize) u8 { return pn.Sites[i].Options[pn.Sites[i].Chosen].Place }
+
+func TestTheArenaOfTheCommonCaller(t *testing.T) {
+	tg := highverify.DefaultTarget()
+	for k := usize(1); k < 9; k++ { tg.Cost[k] = 1000 }
+	tg.Cost[highmir.PlaceArena] = 1
+	// The arena of @mid is not open when @f calls @make, so it cannot have the buffers of @make.
+	if !plans(t, const []byte(aroundArena), "f", &tg) { t.Error(highverify.RejectText(pn.Why)); return }
+	if placeOf(0) != highmir.PlaceArena || pn.Sites[0].Options[pn.Sites[0].Chosen].Scope != 0 || pn.Best.Arena != 16 { t.Error("the arena of the common caller") }
+}
+
+// Static slots: an object that a variable of the program holds to the end, also in a cycle.
+func TestStaticSlots(t *testing.T) {
+	tg := highverify.DefaultTarget()
+	if !plans(t, const []byte(temporaryKept), "f", &tg) { t.Error(highverify.RejectText(pn.Why)); return }
+	kept := usize(99)
+	for i := usize(0); i < pn.SiteN; i++ { if placeOf(i) == highmir.PlaceStatic { kept = i } }
+	if kept == 99 { t.Error("no static slots"); return }
+	if pn.Sites[kept].Options[pn.Sites[kept].Chosen].Slots != pn.Sites[kept].Runs { t.Error("a slot for each object") }
+	// One byte less, and there is no place again.
+	tg.SlotsMost = pn.Sites[kept].Runs*u64(pn.Sites[kept].Stride) - 1
+	if pn.Choose(&g, &an, 0, &tg) && placeOf(kept) == highmir.PlaceStatic { t.Error("the limit of static slots") }
+}
+
+// With room for three or more the branch that makes a new buffer is closed.
+func TestAppendWithRoomNeverGrows(t *testing.T) {
+	tg := highverify.DefaultTarget()
+	for room := u8(1); room <= 4; room++ {
+		var text [4096]byte
+		n := usize(0)
+		src := const []byte(pushes)
+		for i := usize(0); i < len(src) && n < len(text); i++ {
+			if src[i] == 'R' { text[n] = 48 + room; n++; i += 3; continue }
+			text[n] = src[i]
+			n++
+		}
+		if !plans(t, text[:n], "f", &tg) { t.Error(highverify.RejectText(pn.Why)); return }
+		closed := placeOf(0) == highmir.PlaceNever
+		// The ranges do not know the order of the two calls: they say that the length is at most 2.
+		if room != 2 && closed != (room > 2) { t.Error("the growing branch") }
+	}
+}

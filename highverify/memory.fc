@@ -313,16 +313,22 @@ func (x *Analysis) collect(g const *highmir.Graph, f u32) {
 		n := g.Nodes[p.Node]
 		if w.itemCnt >= maxItems { w.full = true; return }
 		it := item{node: p.Node, dst: n.Dst, pos: w.pos[p.Node], start: w.pos[p.Node], exec: 1, call: n.Op == highmir.NCall || n.Op == highmir.NCallInd}
-		weighs := x.weighs(g, p.Node)
+		runs := x.Rng.Ran(p.Node)
+		weighs := runs && x.weighs(g, p.Node)
+		// Without the solver, when the ranges have the bound.
+		known := x.OnlyMemory && x.Rng.Ok && x.Rng.InCall(p.Node) != Endless
+		if known { weighs = false; it.exec = x.Rng.InCall(p.Node) }
+		if !runs { it.exec = 0 }
 		if weighs && x.impossible(p.Facts) { it.exec = 0 }
 		l := p.Loop
 		for step := u32(0); step < highmir.MaxDepth && l != 0; step++ {
 			info := &x.Loops[x.Funcs[f].Loops+l-1]
-			if weighs { it.exec = times(it.exec, x.repeats(l, info, p.Facts)) } else if info.Status == Proven { it.exec = times(it.exec, plus(info.Backs, 1)) } else { it.exec = Endless }
+			if weighs { it.exec = times(it.exec, x.repeats(l, info, p.Facts)) } else if known { } else if info.Status == Proven { it.exec = times(it.exec, plus(info.Backs, 1)) } else { it.exec = Endless }
 			it.loop = vc.Loops[l].Node
 			it.start = w.pos[it.loop]
 			l = vc.Loops[l].Parent
 		}
+		it.exec = least(it.exec, x.Rng.InCall(p.Node))
 		if !it.call {
 			o := x.Rel.ObjectOf(p.Node)
 			it.set.add(o)
@@ -331,9 +337,16 @@ func (x *Analysis) collect(g const *highmir.Graph, f u32) {
 			each := g.SizeIn(g.ElemOfSite(p.Node), x.Lay)
 			room := maxStride
 			if each > 1 { room = maxStride / each }
-			if n.Op == highmir.NNew { it.size[Bytes] = each } else {
-				it.size[Bytes] = times(x.upperIn(p.Facts, p.Term, room), each)
-				for k := u32(0); k < vc.ObCount; k++ {
+			small := false // range.fc has a bound that no target refuses
+			if n.Op == highmir.NNew { it.size[Bytes] = each } else if runs {
+				count := x.Rng.Note(p.Node).Hi
+				if count >= 0 && u64(count) <= room && u64(count) <= highmir.SliceMax(each, x.Lay) {
+					small = true
+					n := u64(count)
+					if !x.OnlyMemory { n = least(n, x.upperIn(p.Facts, p.Term, n)) }
+					it.size[Bytes] = times(n, each)
+				} else { it.size[Bytes] = times(x.upperIn(p.Facts, p.Term, room), each) }
+				for k := u32(0); k < vc.ObCount && !small; k++ {
 					ob := vc.Obs[k]
 					if ob.Kind != ObSize || ob.Node != p.Node { continue }
 					a := x.ask(ob.Facts, ob.Goal)

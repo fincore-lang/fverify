@@ -18,7 +18,8 @@ var leg highverify.LegacyWork
 var shadow ir.Module
 var report [16384]byte
 
-func target() highverify.Target { return highverify.DefaultTarget() }
+// target has no static slots: most tests are about the other places.
+func target() highverify.Target { tg := highverify.DefaultTarget(); tg.SlotsMost = 0; return tg }
 
 // planned analyses, chooses, lowers and validates. It returns false if there is no plan.
 func planned(t *testing.T, code string, root string, tg highverify.Target) bool {
@@ -116,17 +117,19 @@ func TestLocalAndReturnedBuffer(t *testing.T) {
 func TestArenaAndEscapingPointer(t *testing.T) {
 	if !planned(t, temporary, "f", prefer(highmir.PlaceArena)) { t.Error("plan"); return }
 	if placeOf(0) != highmir.PlaceArena || placeOf(1) != highmir.PlaceArena || !plan.Opens[0] { t.Error("both in the arena") }
-	if pn.Best.Arena != 9*32+9*16 || m.RegionInitBytes != 4096 { t.Error("arena size") }
+	if pn.Best.Arena != 9*24+9*16 { t.Error("arena size") }
 	enter := 0
 	leave := 0
-	for i := u32(0); i < m.InstCount; i++ {
-		if m.Insts[i].Op == ir.OpRegionEnter { enter++ }
-		if m.Insts[i].Op == ir.OpRegionExit { leave++ }
+	// The mark of the arena is the first value of @f, and each return stores it again.
+	mark := u32(0)
+	for i := m.Blocks[m.Funcs[0].BlockStart].InstStart; i < m.InstCount; i++ {
+		q := m.Insts[i]
+		if q.Op == ir.OpLoad && mark == 0 { mark = q.Dst; enter++ }
+		if q.Op == ir.OpStore && q.B == mark { leave++ }
 	}
-	if enter != 1 || leave != 2 { t.Error("one enter, and an exit for each return") }
+	if enter != 1 || leave != 2 { t.Error("one mark, and it comes back at each return") }
 	allSame(t, 0, 10, 0)
 	_ = same(t, 0, 9, 0)
-	if vm.RegionDepth != 0 { t.Error("the arena must be closed") }
 	// The last buffer goes to a global cell, so it cannot be in the arena of @f. Its holders
 	// must release it, so they cannot be in the arena either. They form a list, which the
 	// analysis cannot tell from a cycle, so no place is left.
@@ -179,7 +182,7 @@ func TestSharedPoolWithCounter(t *testing.T) {
 	// The width of the counter: 3 owners are too few, and the contract does not allow a stop.
 	f := analyse(t, shared, "f", Budget)
 	tg.CountMax = 3
-	tg.Cost = [7]u32{0, 1000, 1000, 1000, 1000, 1, 1000}
+	tg.Cost = [9]u32{0, 1000, 1000, 1000, 1000, 1, 1000, 0, 1000}
 	_ = pn.Choose(&g, &an, f, &tg)
 	if reason(0, highmir.PlaceRC, 0) != highverify.RejCount { t.Error("narrow counter") }
 	tg.MayStop = true
@@ -329,7 +332,7 @@ var low0 [1]i64
 
 // Random programs with every place as the cheapest one.
 func TestRandomPlansKeepTheBehaviour(t *testing.T) {
-	var chosen [7]u32
+	var chosen [9]u32
 	var refused u32 = 0
 	for round := u32(0); round < 80; round++ {
 		seed = round*7919 + 1

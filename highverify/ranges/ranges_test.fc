@@ -1,0 +1,335 @@
+package ranges_test with Globals
+
+// Every number that a random program shows must be in the range that range.fc gives for the
+// place, and a place without executions must stay silent. The programs have appends, slices,
+// fields, variables, loops, branches and calls.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+var g highmir.Graph
+var chk highmir.Check
+var an highverify.Analysis
+var it highmir.Interp
+var pr highmir.Printer
+var text [262144]byte
+const I = highmir.TIsize
+const U = highmir.TUsize
+var seed u32 = 1
+var nums [256]u32
+var numN u32 = 0
+var lists [256]u32
+var listN u32 = 0
+var boxes [256]u32
+var boxN u32 = 0
+var listTy u32 = 0
+var boxTy u32 = 0
+var refTy u32 = 0
+var see u32 = 0
+var shown u32 = 0
+var nodes [4096]u32
+var low0 [1]u32
+
+func roll(n u32) u32 {
+	seed = seed*1103515245 + 12345
+	if n == 0 { return 0 }
+	return ((seed >> 16) & 32767) % n
+}
+
+func num() u32 { return nums[numN-1-roll(1+roll(numN))] }
+func list() u32 { return lists[listN-1-roll(1+roll(listN))] }
+func box() u32 { return boxes[boxN-1-roll(1+roll(boxN))] }
+func haveNum(v u32) { if numN < 256 { nums[numN] = v; numN++ } }
+func haveList(v u32) { if listN < 256 { lists[listN] = v; listN++ } }
+func haveBox(v u32) { if boxN < 256 { boxes[boxN] = v; boxN++ } }
+
+func usize0(r u32, k u64) u32 { return g.ConstInt(r, U, k) }
+
+func show(r u32, v u32) {
+	if shown >= 4096 { return }
+	args := [2]u32{usize0(r, u64(shown)), v}
+	_ = g.Call(r, see, args[:])
+	// The call is the last node.
+	nodes[shown] = g.NodeCount - 1
+	shown++
+}
+
+func sizeOf(r u32, s u32, part u32) u32 { return g.Convert(r, highmir.ModeWrap, g.Field(r, s, part), I) }
+
+// push is append(s, v) as the front end writes it.
+func push(r u32, s u32, v u32) u32 {
+	old := g.Field(r, s, 1)
+	room := g.Field(r, s, 2)
+	size := g.Arith(r, highmir.NAdd, highmir.ModeWrap, old, usize0(r, 1))
+	node := g.If(r, g.Compare(r, highmir.NUle, size, room), listTy)
+	g.Yield(g.Then(node), g.Slice(g.Then(node), s, usize0(g.Then(node), 0), size, room))
+	no := g.Else(node)
+	show(no, g.Convert(no, highmir.ModeWrap, size, I))
+	big := g.Arith(no, highmir.NAdd, highmir.ModeWrap, g.Arith(no, highmir.NMul, highmir.ModeWrap, size, usize0(no, 2)), usize0(no, 1))
+	fresh := g.NewSlice(no, I, size, big)
+	_ = g.Copy(no, fresh, s)
+	g.Yield(no, fresh)
+	out := g.Result(node)
+	at := [1]u32{old}
+	g.Store(r, g.Addr(r, out, at[:]), v)
+	return out
+}
+
+func fieldAddr(r u32, p u32, k u32) u32 { at := [1]u32{usize0(r, u64(k))}; return g.Addr(r, p, at[:]) }
+
+func test(r u32) u32 {
+	ops := [4]u8{highmir.NSlt, highmir.NSle, highmir.NEq, highmir.NNe}
+	c := g.Compare(r, ops[roll(4)], num(), num())
+	how := roll(6)
+	if how == 0 { return g.Logic(r, highmir.NAnd, c, g.Compare(r, ops[roll(4)], num(), num())) }
+	if how == 1 { return g.Logic(r, highmir.NOr, c, g.Compare(r, ops[roll(4)], num(), num())) }
+	if how == 2 {
+		// `&&` as an `if`
+		node := g.If(r, c, highmir.TBool)
+		g.Yield(g.Then(node), g.Compare(g.Then(node), ops[roll(4)], num(), num()))
+		g.Yield(g.Else(node), g.ConstBool(g.Else(node), false))
+		return g.Result(node)
+	}
+	return c
+}
+
+func statements(r u32, f u32, n u32, loops u32, depth u32) decreases(depth) {
+	if depth == 0 { return }
+	for k := u32(0); k < n; k++ {
+		op := roll(28)
+		if op == 0 { haveNum(g.ConstInt(r, I, u64(roll(20)))) } else if op < 4 {
+			ops := [3]u8{highmir.NAdd, highmir.NSub, highmir.NAdd}
+			haveNum(g.Arith(r, ops[roll(3)], highmir.ModeWrap, num(), num()))
+		} else if op == 4 {
+			how := roll(6)
+			c := g.ConstInt(r, I, u64(1+roll(9)))
+			if how == 0 { haveNum(g.Arith(r, highmir.NMul, highmir.ModeWrap, num(), c)) } else if how == 1 { haveNum(g.Bitwise(r, highmir.NDiv, num(), c)) } else if how == 2 { haveNum(g.Rem(r, num(), c)) } else if how == 3 { haveNum(g.Bitwise(r, highmir.NBand, num(), num())) } else if how == 4 { haveNum(g.Bitwise(r, highmir.NBor, num(), num())) } else {
+				sh := g.ConstInt(r, highmir.TU8, u64(roll(5)))
+				if roll(2) == 0 { haveNum(g.Bitwise(r, highmir.NShr, num(), sh)) } else { haveNum(g.Bitwise(r, highmir.NShl, num(), sh)) }
+			}
+		} else if op == 5 {
+			tys := [4]u32{highmir.TU8, highmir.TI8, highmir.TU32, U}
+			haveNum(g.Convert(r, highmir.ModeWrap, g.Convert(r, highmir.ModeWrap, num(), tys[roll(4)]), I))
+		} else if op < 8 { haveList(push(r, list(), num())) } else if op == 8 {
+			s := list()
+			haveNum(sizeOf(r, s, 1+roll(2)))
+		} else if op == 9 {
+			// s[lo:hi:cap]
+			s := list()
+			size := g.Field(r, s, 1)
+			room := g.Field(r, s, 2)
+			lo := usize0(r, u64(roll(2)))
+			hi := size
+			if roll(3) == 0 { hi = lo }
+			haveList(g.Slice(r, s, lo, hi, room))
+		} else if op == 10 { k := usize0(r, u64(roll(7))); haveList(g.NewSlice(r, I, usize0(r, 0), k)) } else if op == 11 {
+			parts := [2]u32{list(), num()}
+			v := g.Make(r, boxTy, parts[:])
+			p := g.New(r, boxTy)
+			g.Store(r, p, v)
+			haveBox(p)
+		} else if op == 12 { haveNum(g.Load(r, fieldAddr(r, box(), 1))) } else if op == 13 { haveList(g.Load(r, fieldAddr(r, box(), 0))) } else if op == 14 {
+			p := box()
+			how := roll(3)
+			if how == 0 { g.Store(r, fieldAddr(r, p, 1), num()) } else if how == 1 { g.Store(r, fieldAddr(r, p, 0), list()) } else {
+				at := fieldAddr(r, p, 0)
+				g.Store(r, at, push(r, g.Load(r, at), num()))
+			}
+		} else if op >= 26 {
+			// A recursive call with less fuel, or with more up to a limit
+			if f == 3 { continue }
+			fuel := g.Param(f, 3)
+			down := roll(2) == 0
+			go1 := g.Compare(r, highmir.NSlt, g.ConstInt(r, I, 0), fuel)
+			node := g.If(r, go1, boxTy)
+			yes := g.Then(node)
+			less := g.Arith(yes, highmir.NSub, highmir.ModeWrap, fuel, g.ConstInt(yes, I, 1))
+			v := num()
+			if down { v = g.Arith(yes, highmir.NAdd, highmir.ModeWrap, g.Param(f, 0), g.ConstInt(yes, I, u64(roll(4)))) }
+			s := list()
+			if roll(2) == 0 { s = push(yes, g.Param(f, 1), v) }
+			args := [4]u32{v, s, box(), less}
+			g.Yield(yes, g.Call(yes, f, args[:]))
+			no := g.Else(node)
+			parts := [2]u32{list(), num()}
+			g.Yield(no, g.Make(no, boxTy, parts[:]))
+			haveNum(g.Field(r, g.Result(node), 1))
+			haveList(g.Field(r, g.Result(node), 0))
+		} else if op == 25 {
+			// A slice of slices, and a copy of it
+			two := usize0(r, 2)
+			s := g.NewSlice(r, listTy, two, two)
+			at := [1]u32{usize0(r, u64(roll(2)))}
+			g.Store(r, g.Addr(r, s, at[:]), list())
+			if roll(2) == 0 { t := g.NewSlice(r, listTy, two, two); _ = g.Copy(r, t, s); s = t }
+			at[0] = usize0(r, u64(roll(2)))
+			haveList(g.Load(r, g.Addr(r, s, at[:])))
+		} else if op == 24 {
+			// An address that can lead to a field or to an element
+			at := [1]u32{usize0(r, u64(roll(3)))}
+			p := g.VarAddr(r, 2, at[:])
+			if roll(2) == 0 {
+				node := g.If(r, test(r), g.Ptr(listTy))
+				g.Yield(g.Then(node), p)
+				g.Yield(g.Else(node), fieldAddr(g.Else(node), box(), 0))
+				p = g.Result(node)
+			}
+			if roll(2) == 0 { g.Store(r, p, list()) } else { haveList(g.Load(r, p)) }
+		} else if op == 23 {
+			at := [1]u32{g.ConstInt(r, U, u64(roll(8)))}
+			if roll(2) == 0 { at[0] = g.Convert(r, highmir.ModeWrap, g.Bitwise(r, highmir.NBand, num(), g.ConstInt(r, I, u64(roll(8)))), U) }
+			if roll(2) == 0 { g.VarSet(r, 1, at[:], num()) } else { haveNum(g.VarGet(r, 1, at[:])) }
+		} else if op == 22 {
+			words := const []byte("a text of 23 characters")
+			s := g.Text(r, words[:usize(roll(23))])
+			if roll(2) == 0 { both := [2]u32{s, g.Text(r, words[:usize(roll(9))])}; s = g.Concat(r, both[:]) }
+			if roll(3) == 0 { b := g.BytesOf(r, s); haveNum(sizeOf(r, b, 2)); s = g.StrOf(r, b) }
+			haveNum(sizeOf(r, s, 1))
+			i := g.Convert(r, highmir.ModeWrap, num(), U)
+			ask := g.If(r, g.Compare(r, highmir.NUlt, i, g.Field(r, s, 1)), I)
+			g.Yield(g.Then(ask), g.Convert(g.Then(ask), highmir.ModeWrap, g.Elem(g.Then(ask), s, i), I))
+			g.Yield(g.Else(ask), num())
+			haveNum(g.Result(ask))
+			haveNum(i2i(r, g.Elem(r, g.Zero(r, g.Vec(1+roll(6), I)), g.Convert(r, highmir.ModeWrap, num(), U))))
+		} else if op == 15 {
+			none := u32(0)
+			if roll(2) == 0 { g.VarSet(r, 0, low0[:0], num()) } else { haveNum(g.VarGet(r, 0, low0[:0])) }
+			_ = none
+		} else if op == 16 || op == 17 {
+			if f == 1 { continue }
+			args := [4]u32{num(), list(), box(), g.ConstInt(r, I, u64(roll(5)))}
+			v := g.Call(r, 1+roll(f-1), args[:])
+			haveNum(g.Field(r, v, 1))
+			haveList(g.Field(r, v, 0))
+		} else if op == 18 || op == 19 {
+			how := roll(3)
+			ty := I
+			if how == 1 { ty = listTy } else if how == 2 { ty = highmir.TNone }
+			node := g.If(r, test(r), ty)
+			a := numN
+			b := listN
+			c := boxN
+			for side := u32(0); side < 2; side++ {
+				q := g.Then(node)
+				if side == 1 { q = g.Else(node) }
+				statements(q, f, roll(4), loops, depth-1)
+				if side == 1 && roll(4) == 0 { parts := [2]u32{list(), num()}; g.Ret(q, g.Make(q, boxTy, parts[:])) } else if how == 0 { g.Yield(q, num()) } else if how == 1 { g.Yield(q, list()) } else { g.Yield(q, 0) }
+				numN = a
+				listN = b
+				boxN = c
+			}
+			if how == 0 { haveNum(g.Result(node)) } else if how == 1 { haveList(g.Result(node)) }
+		} else if loops > 0 {
+			inits := [3]u32{g.ConstInt(r, I, u64(roll(3))), num(), list()}
+			tys := [3]u32{I, I, listTy}
+			node := g.Loop(r, inits[:], tys[:], listTy)
+			body := g.Then(node)
+			a := numN
+			b := listN
+			c := boxN
+			haveNum(g.Carried(node, 0))
+			haveNum(g.Carried(node, 1))
+			haveList(g.Carried(node, 2))
+			stop := g.If(body, g.Compare(body, highmir.NSlt, g.Carried(node, 0), g.ConstInt(body, I, u64(roll(7)))), highmir.TNone)
+			g.Yield(g.Then(stop), 0)
+			g.Break(g.Else(stop), list())
+			statements(body, f, 1+roll(4), loops-1, depth-1)
+			next := [3]u32{g.Arith(body, highmir.NAdd, highmir.ModeWrap, g.Carried(node, 0), g.ConstInt(body, I, u64(1+roll(2)))), num(), list()}
+			g.Next(body, next[:])
+			numN = a
+			listN = b
+			boxN = c
+			haveList(g.Result(node))
+		}
+		if roll(2) == 0 { show(r, num()) }
+		if roll(3) == 0 { show(r, sizeOf(r, list(), 1+roll(2))) }
+	}
+}
+
+func program() {
+	g.Reset()
+	shown = 0
+	listTy = g.SliceOf(I)
+	parts := [2]u32{listTy, I}
+	boxTy = g.Struct(parts[:])
+	refTy = g.Ptr(boxTy)
+	_ = g.NewStatic(const []byte("x"), I)
+	_ = g.NewStatic(const []byte("y"), g.Vec(8, I))
+	_ = g.NewStatic(const []byte("z"), g.Vec(3, listTy))
+	see = g.NewExtern(const []byte("test.see"))
+	_ = g.AddParam(see, U)
+	_ = g.AddParam(see, I)
+	g.SetEffects(see, highmir.EffFileWrite)
+	names := [3]string{"a", "b", "c"}
+	for f := u32(1); f < 4; f++ {
+		_ = g.NewFunc(const []byte(names[f-1]))
+		numN = 0
+		listN = 0
+		boxN = 0
+		body := g.Body(f)
+		haveNum(g.AddParam(f, I))
+		if f < 3 { haveList(g.AddParam(f, listTy)); haveBox(g.AddParam(f, refTy)); _ = g.AddParam(f, I) }
+		g.SetResult(f, boxTy)
+		haveNum(g.ConstInt(body, I, u64(roll(5))))
+		haveList(g.NewSlice(body, I, usize0(body, 0), usize0(body, u64(roll(9)))))
+		both := [2]u32{list(), num()}
+		p := g.New(body, boxTy)
+		g.Store(body, p, g.Make(body, boxTy, both[:]))
+		haveBox(p)
+		statements(body, f, 4+roll(8), 2, 5)
+		last := [2]u32{list(), num()}
+		g.Ret(body, g.Make(body, boxTy, last[:]))
+	}
+	g.InferEffects()
+}
+
+func i2i(r u32, v u32) u32 { return g.Convert(r, highmir.ModeWrap, v, I) }
+
+func say(n *usize, v i64) {
+	ir.BufAppendStr(text[:], n, " ")
+	if v < 0 { ir.BufAppendStr(text[:], n, "-"); v = -v }
+	ir.BufAppendU64(text[:], n, u64(v))
+}
+
+func TestEveryNumberIsInItsRange(t *testing.T) {
+	var narrow u32 = 0
+	var closed u32 = 0
+	var seen u32 = 0
+	for round := u32(0); round < 400; round++ {
+		seed = round*7919 + 1
+		program()
+		if !highmir.Validate(&g, &chk) { t.Error(string(chk.Message(0))); return }
+		if !an.Run(&g, highmir.Words(64), 3, 50) { t.Error("run"); return }
+		if !an.Rng.Ok { t.Error("no ranges"); continue }
+		for i := u32(0); i < shown; i++ {
+			if !an.Rng.Ran(nodes[i]) { closed++; continue }
+			v := an.Rng.Note(nodes[i])
+			if v.Hi != highverify.Infinite && v.Lo > -highverify.Infinite { narrow++ }
+		}
+		for a := u32(0); a < 6; a++ {
+			vals := [6]u64{0, 1, 7, 0xFFFFFFFFFFFFFFFF, 0x7FFFFFFFFFFFFFFF, 1000}
+			args := [1]u64{vals[a]}
+			_ = it.Run(&g, highmir.Words(64), 3, args[:], 200000)
+			for at := u32(0); at+3 < it.Out.N; at += 4 {
+				k := u32(it.Out.W[at+2])
+				v := i64(it.Out.W[at+3])
+				seen++
+				q := an.Rng.Note(nodes[k])
+				if an.Rng.Ran(nodes[k]) && (v >= q.Lo || q.Lo == -highverify.Infinite) && v <= q.Hi { continue } // infinite: no bound
+				n := usize(0)
+				say(&n, i64(round)); say(&n, i64(k)); say(&n, v); say(&n, q.Lo); say(&n, q.Hi); say(&n, i64(nodes[k]))
+				t.Error(string(text[:n]))
+				return
+			}
+		}
+	}
+	if seen < 20000 || narrow < 2000 || closed < 500 {
+		n := usize(0)
+		say(&n, i64(seen)); say(&n, i64(narrow)); say(&n, i64(closed))
+		t.Error(string(text[:n]))
+	}
+}

@@ -23,7 +23,7 @@ import (
 
 const (
 	MaxPlanSites usize = 256
-	MaxOptions   usize = 12
+	MaxOptions   usize = 13
 	SearchNodes  u32   = 20000
 	maxEdgesKept usize = 4096
 
@@ -60,7 +60,8 @@ const (
 	RejHolder    u8 = 25 // a field that does not end by dropping holds a pool object
 	RejDepth     u8 = 26 // the stack has no bound
 	RejWide      u8 = 27 // too many addresses in one element
-	rejCount     usize = 28
+	RejPath      u8 = 28 // the object can exist outside the arena
+	rejCount     usize = 29
 	maxCounted   u32 = 256 // addresses in one element of a pool object
 
 	PlanOk      u8 = 1
@@ -82,14 +83,15 @@ type Target struct {
 	FrameBytes u64 // largest storage for one node in a frame
 	Heap      bool // objects without another place can go to a heap that never frees
 	ArgWords  u32  // argument registers
-	Cost      [7]u32 // operations of one allocation and its release, by place
+	Cost      [9]u32 // operations of one allocation and its release, by place
 	ArenaUnit u32  // alignment of arena objects
 	ArenaPage u32  // the arena is a multiple of this, 0 = exact
 	ArenaHead u32  // bytes in front of the arena
+	SlotsMost u64  // bytes of static memory for the objects of one site that live to the end
 }
 
 func DefaultTarget() Target {
-	return Target{Stack: Endless, Arena: Endless, Static: Endless, Total: Endless, Goal: GoalCost, PoolSlots: 16, CountMax: 65535, FrameMax: 16, FrameBytes: 1048576, ArgWords: 8, Cost: [7]u32{0, 1, 2, 3, 8, 12, 100}, ArenaUnit: 16}
+	return Target{Stack: Endless, Arena: Endless, Static: Endless, Total: Endless, Goal: GoalCost, PoolSlots: 16, CountMax: 65535, FrameMax: 16, FrameBytes: 1048576, ArgWords: 8, Cost: [9]u32{0, 1, 2, 3, 8, 12, 100, 0, 13}, ArenaUnit: 8, SlotsMost: 1048576}
 }
 
 type Option struct {
@@ -149,7 +151,8 @@ type Planner struct {
 	Fitting  u32 // complete plans that fit, as far as they were looked at
 	Refused  [rejCount]u32 // plans and parts of plans by reason
 	Base     [highmir.MaxFuncs]u32 // bytes of a frame without objects; see fcodegen/memplan
-	Leaf     u32 // frames of the pool functions, which every function can call
+	Leaf     u32 // frames of the functions of the memory, which every function can call
+	moves    bool // there is a copy, so one of them is there without pools too
 	arrays   [highmir.MaxFuncs]u64
 	cells    u64
 	siteOf   [MaxObjects]u32 // object -> plan site+1
@@ -165,6 +168,8 @@ type Planner struct {
 	frame    [highmir.MaxFuncs]u64
 	arena    [highmir.MaxFuncs]u64
 	high     [highmir.MaxFuncs]u64
+	seen     [highmir.MaxFuncs]bool // work of around
+	todo     [highmir.MaxFuncs]u32
 }
 
 func RejectText(why u8) string {
@@ -194,6 +199,7 @@ func RejectText(why u8) string {
 	if why == RejStatic { return "the limit of static memory is exceeded" }
 	if why == RejTotal { return "the limit of all memory is exceeded" }
 	if why == RejNested { return "an inner arena ends before the object" }
+	if why == RejPath { return "the function is also called while the arena is not open" }
 	if why == RejHolder { return "a frame or an arena holds a pool object and does not release it" }
 	if why == RejDepth { return "the depth of the stack has no bound" }
 	return "unknown"
@@ -202,6 +208,8 @@ func RejectText(why u8) string {
 func PlaceName(p u8) string {
 	if p == highmir.PlaceFrame { return "frame" }
 	if p == highmir.PlaceCaller { return "caller frame" }
+	if p == highmir.PlaceStatic { return "static memory, a slot for each object" }
+	if p == highmir.PlaceNever { return "none, no execution comes here" }
 	if p == highmir.PlaceArena { return "arena" }
 	if p == highmir.PlaceUnique { return "pool, one owner" }
 	if p == highmir.PlaceRC { return "pool, counted" }
@@ -219,6 +227,32 @@ func (p *Planner) whyStays(x const *Analysis, f u32, o u32) u8 {
 }
 
 // countRuns fills runs[h]: how many times `h` starts in one call of `s`.
+// around reports whether the root can reach function `s` without a call of `f`. Then nobody opens
+// the arena of `f` for the objects of `s`, and nobody resets it.
+func (p *Planner) around(g const *highmir.Graph, x const *Analysis, f u32, s u32) bool {
+	if f == p.Root || f == s { return false }
+	for h := u32(0); h < g.FuncCount; h++ { p.seen[h] = false }
+	p.seen[p.Root] = true
+	p.todo[0] = p.Root
+	n := usize(1)
+	w := &x.mem
+	for at := usize(0); at < n && at < highmir.MaxFuncs; at++ {
+		h := p.todo[at]
+		if h == s { return true }
+		for k := usize(0); k < w.fromN[h]; k++ {
+			it := &w.stored[w.from[h]+k]
+			if !it.call && !it.rec { continue }
+			for c := u32(0); c < g.FuncCount; c++ {
+				if c == f || p.seen[c] || !x.target(it.node, c) || n >= highmir.MaxFuncs { continue }
+				p.seen[c] = true
+				p.todo[n] = c
+				n++
+			}
+		}
+	}
+	return false
+}
+
 func (p *Planner) countRuns(g const *highmir.Graph, x const *Analysis, s u32) {
 	for h := u32(0); h < g.FuncCount; h++ { p.runs[h] = 0 }
 	p.runs[s] = 1
@@ -329,6 +363,7 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 	p.Outside = 0
 	p.cells = g.StaticBytes(x.Lay)
 	p.uncounted = RejNone
+	p.moves = false
 	for o := usize(0); o < MaxObjects; o++ { p.siteOf[o] = 0; p.double[o] = 0 }
 	for f := u32(0); f < g.FuncCount; f++ { p.arrays[f] = 0 }
 	p.countRuns(g, x, p.Root)
@@ -338,6 +373,7 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 		if x.Funcs[g.Regions[n.In].Func].InScope {
 			if n.Op == highmir.NCopy && p.uncounted == RejNone && g.HasPointer(g.Types[g.TypeOf(n.A)].Elem) { p.uncounted = RejCopy }
 			if highmir.IsUnsafe(n.Op) { p.uncounted = RejUnsafe }
+			if n.Op == highmir.NCopy || n.Op == highmir.NConcat || n.Op == highmir.NStrOf || n.Op == highmir.NBytesOf { p.moves = true }
 		}
 		if !highmir.Allocates(n.Op) { continue }
 		f := g.Values[n.Dst].Func
@@ -367,6 +403,8 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 
 // options fills the options of all sites, in the order of preference.
 func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) bool {
+	tasks := false
+	for id := u32(1); id < g.NodeCount; id++ { if g.Nodes[id].Op == highmir.NPrompt { tasks = true } }
 	for i := usize(0); i < p.SiteN; i++ { p.Sites[i].Live = x.Instances(g, p.Root, p.Sites[i].Obj) }
 	for v := u32(0); v < g.ValueCount; v++ { p.own.Managed[v] = g.HasPointer(g.TypeOf(v)) }
 	for f := u32(0); f < g.FuncCount; f++ {
@@ -386,6 +424,7 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 		s.Owners = p.owners(g, x, s.Obj)
 		info := x.Site(s.Node)
 		calls := least(s.Runs, 1048576)
+		if s.Runs == 0 { p.option(s, Option{Place: highmir.PlaceNever}); continue }
 		if s.Bytes > maxStride {
 			p.option(s, Option{Place: highmir.PlaceFrame, Why: RejSize, At: s.Node})
 			if t.Heap { p.option(s, Option{Place: highmir.PlaceHeap, Slots: s.Runs, Cost: times(calls, u64(t.Cost[highmir.PlaceHeap]))}) }
@@ -408,10 +447,13 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 			p.countRuns(g, x, f)
 			a = Option{Place: highmir.PlaceArena, Scope: f, Slots: times(p.runs[s.Func], info.Exec), Why: p.whyStays(x, f, s.Obj)}
 			if a.Why == RejNone && x.Funcs[f].Recursive { a.Why = RejRecursive }
+			if a.Why == RejNone && p.around(g, x, f, s.Func) { a.Why = RejPath }
 			if a.Why == RejNone && a.Slots == Endless { a.Why = RejGrowth }
 			if a.Why == RejNone && t.Arena == 0 { a.Why = RejArena } // also for an object that never exists
+			if a.Why == RejNone && tasks { a.Why = RejNested } // a task can stop between two others
+			if a.Slots == 0 { a.Slots = 1 } // it never runs
 			// Keep room for both pools; other functions only if nothing excludes them.
-			if usize(s.OptionN)+4 > MaxOptions || (a.Why != RejNone && f != s.Func && f != p.Root) { continue }
+			if usize(s.OptionN)+5 > MaxOptions || (a.Why != RejNone && f != s.Func && f != p.Root) { continue }
 			p.option(s, a)
 		}
 		// Pools
@@ -430,6 +472,10 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 			if a.Slots == 0 { a.Slots = 1 }
 			p.option(s, a)
 		}
+		// A slot for each object that can ever exist. Nothing is freed, and nothing grows.
+		a = Option{Place: highmir.PlaceStatic, Slots: s.Runs}
+		if s.Runs == Endless { a.Why = RejGrowth } else if times(s.Runs, u64(s.Stride)) > t.SlotsMost { a.Why = RejSlots }
+		if t.SlotsMost > 0 { p.option(s, a) }
 		if t.Heap { p.option(s, Option{Place: highmir.PlaceHeap, Slots: s.Runs}) }
 		for k := u32(0); k < s.OptionN; k++ { s.Options[k].Cost = times(calls, u64(t.Cost[s.Options[k].Place])) }
 	}
@@ -485,6 +531,15 @@ func (p *Planner) Evaluate(g const *highmir.Graph, x const *Analysis, t const *T
 	w := &x.mem
 	e.Static = p.cells
 	pools := false
+	opened := usize(0) // functions with an arena
+	for i := usize(0); i < p.SiteN; i++ {
+		if pick[i] == unset || pick[i] >= p.Sites[i].OptionN { continue }
+		o := &p.Sites[i].Options[pick[i]]
+		if o.Place != highmir.PlaceArena || p.arena[o.Scope] != 0 { continue }
+		p.arena[o.Scope] = 1
+		if opened < highmir.MaxFuncs { p.todo[opened] = o.Scope; opened++ }
+	}
+	for i := usize(0); i < opened; i++ { p.arena[p.todo[i]] = 0 }
 	for i := usize(0); i < p.SiteN; i++ {
 		if pick[i] == unset { continue }
 		s := &p.Sites[i]
@@ -509,17 +564,17 @@ func (p *Planner) Evaluate(g const *highmir.Graph, x const *Analysis, t const *T
 			if unit == 0 { unit = 8 }
 			p.arena[o.Scope] = plus(p.arena[o.Scope], times(o.Slots, (u64(s.Stride)+unit-1)/unit*unit))
 			// Another scope between this one and the allocation would free the object too early.
-			for k := usize(0); k < p.SiteN; k++ {
-				if pick[k] == unset || p.Sites[k].Options[pick[k]].Place != highmir.PlaceArena { continue }
-				in := p.Sites[k].Options[pick[k]].Scope
+			for k := usize(0); k < opened; k++ {
+				in := p.todo[k]
 				if in != o.Scope && x.Rel.MayCall(o.Scope, in) && x.inTree(in, s.Func) { e.Why = RejNested; return e }
 			}
-		} else if o.Place != highmir.PlaceHeap { pools = true; e.Static = plus(e.Static, plus(bytes, plus(times(o.Slots, u64(highmir.SlotHeader)), u64(highmir.PoolHeader)))) }
+		} else if o.Place == highmir.PlaceStatic { e.Static = plus(e.Static, plus(bytes, u64(highmir.StaticHeader))) } else if o.Place != highmir.PlaceHeap && o.Place != highmir.PlaceNever { pools = true; e.Static = plus(e.Static, plus(bytes, plus(times(o.Slots, u64(highmir.SlotHeader)), u64(highmir.PoolHeader)))) }
 	}
 	for i := usize(0); i < p.edgeN; i++ {
 		a := p.edges[i].from
 		b := p.edges[i].to
 		if pick[a] == unset || pick[b] == unset { continue }
+		if p.Sites[a].Options[pick[a]].Place == highmir.PlaceNever { continue }
 		if pooled(p.Sites[b].Options[pick[b]].Place) && !pooled(p.Sites[a].Options[pick[a]].Place) { e.Why = RejHolder; e.Site = b; return e }
 	}
 	e.Region = p.deepest(g, x, &p.arena)
@@ -530,7 +585,7 @@ func (p *Planner) Evaluate(g const *highmir.Graph, x const *Analysis, t const *T
 		e.Arena += u64(t.ArenaHead)
 	}
 	e.Stack = p.deepest(g, x, &p.frame)
-	if pools { e.Stack = plus(e.Stack, u64(p.Leaf)) }
+	if pools || p.moves { e.Stack = plus(e.Stack, u64(p.Leaf)) }
 	e.Why = RejNone
 	if e.Stack == Endless && (t.Stack != Endless || t.Total != Endless) { e.Why = RejDepth } else if e.Stack > t.Stack { e.Why = RejStack } else if e.Arena > t.Arena { e.Why = RejArena } else if e.Static > t.Static { e.Why = RejStatic } else if plus(plus(e.Stack, e.Arena), e.Static) > t.Total { e.Why = RejTotal }
 	e.Ok = e.Why == RejNone
@@ -583,13 +638,13 @@ func (p *Planner) search(g const *highmir.Graph, x const *Analysis, t const *Tar
 	}
 }
 
-// simple takes the first place of each site that depends on no other site: not a pool, and one
-// arena at most. The heap is always such a place. It is for programs with too many plans.
+// simple takes for each site the first place that fits the places of the earlier sites. It is for
+// programs with too many plans.
 func (p *Planner) simple(g const *highmir.Graph, x const *Analysis, t const *Target) {
 	for i := usize(0); i < p.SiteN; i++ {
 		for k := u32(0); k < p.Sites[i].OptionN; k++ {
 			o := p.Sites[i].Options[k]
-			if o.Why != RejNone || pooled(o.Place) || o.Place == highmir.PlaceArena { continue }
+			if o.Why != RejNone { continue }
 			p.pick[i] = k
 			if p.Evaluate(g, x, t, p.pick[:p.SiteN]).Ok { break }
 		}
@@ -673,6 +728,11 @@ func (p const *Planner) Write(g const *highmir.Graph, x const *Analysis, t const
 			q.Pool = out.PoolBytes
 			out.PoolBytes += u32(bytes)
 			for v := u32(1); v < g.ValueCount; v++ { if g.HasPointer(g.TypeOf(v)) && x.Rel.PointsTo(v, s.Obj) { out.Managed[v] = true } }
+		}
+		if o.Place == highmir.PlaceStatic {
+			if u64(out.SlotBytes)+times(o.Slots, u64(s.Stride))+u64(highmir.StaticHeader) > 0x7FFFFFFF { return false }
+			q.Pool = out.SlotBytes
+			out.SlotBytes += q.Slots*s.Stride + highmir.StaticHeader
 		}
 		if !out.Put(q) { return false }
 	}

@@ -87,6 +87,7 @@ type Analysis struct {
 	OnlyMemory bool // the ends of loops that use no memory are not looked at
 	makes    [highmir.MaxFuncs]bool // see allocating
 	mem     memWork
+	Rng     Ranges // see range.fc
 }
 
 // ask decides `facts imply goal`.
@@ -505,6 +506,10 @@ func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, bud
 	}
 	x.allocating(g)
 	x.contracts(g)
+	// For memory alone the ranges often have every bound, and they are faster than the solver.
+	x.Rng.Ok = false
+	if x.OnlyMemory && !x.OnlyEnds { x.Rng.before = true; x.ranges(g, root); x.Rng.before = false }
+	asked := false
 	for f := u32(0); f < g.FuncCount; f++ {
 		me := &x.Funcs[f]
 		if !me.InScope { continue }
@@ -517,8 +522,9 @@ func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, bud
 		for l := u32(1); l <= n; l++ {
 			info := &x.Loops[x.LoopCnt]
 			x.LoopCnt++
-			if x.OnlyMemory && !x.matters(g, l) { *info = LoopInfo{Func: f, Node: x.W.vc.Loops[l].Node, Status: Unknown, Why: WhyBudget}; continue }
+			if x.OnlyMemory && (!x.matters(g, l) || x.Rng.Ends(x.W.vc.Loops[l].Node)) { *info = LoopInfo{Func: f, Node: x.W.vc.Loops[l].Node, Status: Unknown, Why: WhyBudget}; continue }
 			x.loop(g, f, l, info)
+			asked = true
 			if info.Status != Proven && me.Status == Proven { me.Status = Unknown; me.Why = info.Why; me.Node = info.Node }
 			if info.Status == Disproved { me.Status = Disproved; me.Why = WhyNone; me.Node = info.Node }
 		}
@@ -527,7 +533,7 @@ func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, bud
 		if !x.Rel.May(RCalls, f, f, 0) { continue }
 		if !x.calls(g, f) { me.Status = Unknown; me.Why = WhyTooLarge }
 	}
-	if !x.Rel.Complete { x.memory(g); return true }
+	if !x.Rel.Complete { x.Rng.Ok = false; x.memory(g); return true }
 	for f := u32(0); f < g.FuncCount; f++ {
 		if x.Funcs[f].InScope && !x.Funcs[f].Recursive && x.Rel.May(RCalls, f, f, 0) { x.descend(g, f) }
 	}
@@ -542,7 +548,7 @@ func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, bud
 			}
 		}
 	}
-	if !x.OnlyEnds { x.memory(g) }
+	if !x.OnlyEnds { if asked || !x.OnlyMemory { x.ranges(g, root) }; x.memory(g) }
 	return true
 }
 
@@ -614,3 +620,6 @@ func (x const *Analysis) LoopOf(node u32) LoopInfo {
 	for i := u32(0); i < x.LoopCnt; i++ { if x.Loops[i].Node == node { return x.Loops[i] } }
 	return LoopInfo{Status: Unknown, Why: WhyTooLarge}
 }
+
+// ranges runs range.fc with the answers that are there.
+func (x *Analysis) ranges(g const *highmir.Graph, root u32) { x.Rng.Run(g, x, root) }
