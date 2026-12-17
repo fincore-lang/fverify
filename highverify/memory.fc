@@ -28,11 +28,11 @@ import (
 const (
 	Endless u64 = 0xFFFFFFFFFFFFFFFF // no bound
 
-	maxItems    usize = 256 // allocations and calls of one function
-	maxPointers usize = 2048
+	maxItems    usize = 2048 // allocations and calls of one function
+	maxPointers usize = 8192
 	setWords    usize = MaxObjects / 64
-	maxClauses  usize = 1024
-	maxStored   usize = 4096
+	maxClauses  usize = 8192
+	maxStored   usize = 32768
 
 	Bytes usize = 0
 	Slots usize = 1 // number of objects

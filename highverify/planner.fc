@@ -162,7 +162,8 @@ type Planner struct {
 	own      highmir.Owner
 	double   [MaxObjects]u32 // node of a Retain event
 	held     [MaxObjects]bool // work of owners
-	uncounted u8 // a reason against every pool, RejNone = none
+	uncounted [MaxObjects]u8 // a reason against a pool for the object, RejNone = none
+	copied    [MaxObjects]bool // work: its content is copied
 	pick     [MaxPlanSites]u32
 	cheapest [MaxPlanSites + 1]u64
 	frame    [highmir.MaxFuncs]u64
@@ -362,7 +363,7 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 	p.Missing = 0
 	p.Outside = 0
 	p.cells = g.StaticBytes(x.Lay)
-	p.uncounted = RejNone
+	for o := usize(0); o < MaxObjects; o++ { p.uncounted[o] = RejNone; p.copied[o] = false }
 	p.moves = false
 	for o := usize(0); o < MaxObjects; o++ { p.siteOf[o] = 0; p.double[o] = 0 }
 	for f := u32(0); f < g.FuncCount; f++ { p.arrays[f] = 0 }
@@ -371,8 +372,12 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 		n := g.Nodes[id]
 		if n.Op == highmir.NAlloc { f := g.Values[n.Dst].Func; t := g.Types[g.TypeOf(n.Dst)]; p.arrays[f] += u64((t.Len*highmir.SizeOf(t.Elem, x.Lay.Word)+7) & ^u32(7)) }
 		if x.Funcs[g.Regions[n.In].Func].InScope {
-			if n.Op == highmir.NCopy && p.uncounted == RejNone && g.HasPointer(g.Types[g.TypeOf(n.A)].Elem) { p.uncounted = RejCopy }
-			if highmir.IsUnsafe(n.Op) { p.uncounted = RejUnsafe }
+			if n.Op == highmir.NCopy && g.HasPointer(g.Types[g.TypeOf(n.A)].Elem) {
+				for o := u32(0); o < x.Rel.ObjCount; o++ { if x.Rel.PointsTo(n.B, o) { p.copied[o] = true } }
+			}
+			if highmir.IsUnsafe(n.Op) {
+				for o := u32(0); o < x.Rel.ObjCount; o++ { if x.Rel.PointsTo(n.A, o) || x.Rel.PointsTo(n.Dst, o) { p.uncounted[o] = RejUnsafe } }
+			}
 			if n.Op == highmir.NCopy || n.Op == highmir.NConcat || n.Op == highmir.NStrOf || n.Op == highmir.NBytesOf { p.moves = true }
 		}
 		if !highmir.Allocates(n.Op) { continue }
@@ -386,6 +391,12 @@ func (p *Planner) inventory(g const *highmir.Graph, x *Analysis) bool {
 		p.Sites[p.SiteN] = s
 		p.SiteN++
 		p.siteOf[o] = u32(p.SiteN)
+	}
+	// A copy of elements does not count the addresses in them.
+	for i := u32(0); i < x.Rel.In.Rel.Tuples(); i++ {
+		rel, _, _ := x.Rel.In.Rel.Step(i, 0)
+		if rel != RHeap || !p.copied[x.Rel.In.Rel.Column(i, 0)] { continue }
+		if b := x.Rel.In.Rel.Column(i, 2); p.uncounted[b] == RejNone { p.uncounted[b] = RejCopy }
 	}
 	// Constant texts are static too. Equal ones have one place.
 	for id := u32(1); id < g.NodeCount; id++ {
@@ -468,7 +479,7 @@ func (p *Planner) options(g const *highmir.Graph, x *Analysis, t const *Target) 
 				if t.MayStop { a.Slots = u64(t.PoolSlots); a.Stops = true } else if a.Why == RejNone { a.Why = RejGrowth }
 			}
 			if g.Pointers(g.ElemOfSite(s.Node)) > maxCounted { a.Why = RejWide }
-			if p.uncounted != RejNone { a.Why = p.uncounted }
+			if p.uncounted[s.Obj] != RejNone { a.Why = p.uncounted[s.Obj] }
 			if a.Slots == 0 { a.Slots = 1 }
 			p.option(s, a)
 		}
@@ -716,6 +727,7 @@ func (p const *Planner) Write(g const *highmir.Graph, x const *Analysis, t const
 	out.Reset()
 	if p.Status != PlanOk { out.Active = false; return false }
 	out.CountMax = t.CountMax
+	out.CopiesFree = true
 	for f := u32(0); f < g.FuncCount; f++ { out.Skip[f] = !x.Funcs[f].InScope }
 	for i := usize(0); i < p.SiteN; i++ {
 		s := &p.Sites[i]
