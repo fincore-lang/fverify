@@ -554,11 +554,6 @@ func (r const *Ranges) apart(a u32, b u32) (Range, bool) {
 	return out, false
 }
 
-func turned(op u8) u8 {
-	if op == highmir.NUlt { return highmir.NUle }
-	return highmir.NUlt
-}
-
 // compared gives the range of a comparison.
 func (r const *Ranges) compared(op u8, a u32, b u32) Range {
 	d := r.distance(a, b)

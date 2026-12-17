@@ -366,7 +366,7 @@ func (c *VC) memory(g const *highmir.Graph, n const *highmir.Node, id u32, facts
 	}
 	if op == highmir.NSlice { return c.cut(g, n, id, facts) }
 	if op == highmir.NCopy { return c.term(TIte, false, c.term(TUlt, true, c.parts[a+1], c.parts[b+1], 0), c.parts[a+1], c.parts[b+1]), facts }
-	if op == highmir.NCast { return a, facts }
+	if op == highmir.NCast || op == highmir.NAs { return a, facts }
 	if op == highmir.NStrData { return c.parts[a], facts }
 	if op == highmir.NPtrInt || op == highmir.NIntPtr || op == highmir.NPtrAdd { return c.unknown(g, dst), facts }
 	if op == highmir.NRawSlice || op == highmir.NRawStr {

@@ -317,8 +317,10 @@ func (p *Planner) callerOption(g const *highmir.Graph, x const *Analysis, s cons
 		}
 	}
 	// Functions with a hidden parameter cannot be called through a value.
-	for id := u32(1); id < g.NodeCount; id++ {
-		if g.Nodes[id].Op == highmir.NFuncRef && g.Nodes[id].Callee == f { r.Why = RejIndirect; r.At = id; return r }
+	if g.Taken(f) {
+		r.Why = RejIndirect
+		for id := u32(1); id < g.NodeCount; id++ { if g.Nodes[id].Op == highmir.NFuncRef && g.Nodes[id].Callee == f { r.At = id; break } }
+		return r
 	}
 	r.At = 0
 	r.Why = RejNone

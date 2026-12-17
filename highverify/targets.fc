@@ -1,0 +1,69 @@
+// Targets of calls through a value (`highverify/targets.fc`).
+//
+// A call through a function value can reach the functions that the value may point to: RTarget
+// of the relational analysis. For a short list the translation compares the address with each
+// function and calls it directly; else it calls the address. The plan has the list.
+package highverify pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+)
+
+const MaxUnknownCalls usize = 16
+
+// Calls counts the calls through a value by the number of their targets.
+type Calls struct {
+	None     u32 // no function can come there
+	One      u32
+	Few      u32 // 2 to highmir.MaxDirect
+	Many     u32
+	Unknown  u32 // a function from outside the program is possible, or there is no analysis
+	At       [MaxUnknownCalls]u32 // the first calls with unknown targets
+	AtN      usize
+	From     [MaxUnknownCalls]u32 // for each: the node that gives the unknown value, or 0
+}
+
+func (c *Calls) unknown(call u32, from u32) {
+	c.Unknown++
+	if c.AtN >= MaxUnknownCalls { return }
+	c.At[c.AtN] = call
+	c.From[c.AtN] = from
+	c.AtN++
+}
+
+// Targets writes the targets of every call through a value in scope into `out`, and counts them.
+func Targets(g const *highmir.Graph, x const *Analysis, out *highmir.Plan, c *Calls) bool {
+	*c = Calls{}
+	var fs [highmir.MaxDirect]u32
+	for id := u32(1); id < g.NodeCount; id++ {
+		n := g.Nodes[id]
+		if n.Op != highmir.NCallInd || !x.Funcs[g.Regions[n.In].Func].InScope { continue }
+		if !x.Rel.Complete || x.Rel.May(RTarget, id, AnyFunc, 0) { c.unknown(id, origin(g, n.A)); continue }
+		k := usize(0)
+		fty := g.TypeOf(n.A)
+		for f := u32(0); f < g.FuncCount; f++ {
+			// A function of another type cannot be the value: High-MIR has no cast of functions.
+			if !x.Rel.May(RTarget, id, f, 0) || !g.Fits(f, fty) { continue }
+			if k < len(fs) { fs[k] = f }
+			k++
+		}
+		if k == 0 { c.None++; continue }
+		if k == 1 { c.One++ } else if k <= len(fs) { c.Few++ } else { c.Many++; continue }
+		if !out.AddTargets(id, fs[:k]) { return false }
+	}
+	return true
+}
+
+// origin follows the value `v` back to the node where the analysis loses the function: a parameter
+// of the root, a load from memory that code outside can change, or a number made an address.
+// It gives 0 when it does not find it in a few steps.
+func origin(g const *highmir.Graph, v u32) u32 {
+	for step := 0; step < 16; step++ {
+		d := g.Values[v].Def
+		if d == 0 { return 0 }
+		n := g.Nodes[d]
+		if n.Op == highmir.NAs || n.Op == highmir.NCast || n.Op == highmir.NField || n.Op == highmir.NElem { v = n.A; continue }
+		return d
+	}
+	return 0
+}

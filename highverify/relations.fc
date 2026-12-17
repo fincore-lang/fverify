@@ -113,6 +113,9 @@ type Relate struct {
 	FactCnt  usize
 	Complete bool // false: nothing can be excluded
 	Skip     [highmir.MaxFuncs]bool // functions that the root cannot reach; they give no facts
+	Start    bool // the root is the start of the program: every variable holds zeros before it
+	wait     [highmir.MaxStatics]u32 // constants whose cells are not facts yet
+	waitN    usize
 
 	ObjKind  [MaxObjects]u8
 	ObjOf    [MaxObjects]u32 // node, function or cell
@@ -186,7 +189,7 @@ func (r const *Relate) fieldOf(g const *highmir.Graph, p u32) u32 {
 	n := g.Nodes[id]
 	if r.blurred || n.Dst != p || (n.Op != highmir.NAddr && n.Op != highmir.NVarAddr) || n.ArgCount == 0 { return anyField }
 	k0 := g.KindOf(g.Types[g.TypeOf(p)].Elem)
-	if k0 != highmir.TKPtr && k0 != highmir.TKSlice && k0 != highmir.TKStr { return anyField }
+	if k0 != highmir.TKPtr && k0 != highmir.TKSlice && k0 != highmir.TKStr && k0 != highmir.TKFn { return anyField }
 	if n.Op == highmir.NAddr && n.ArgCount == 1 && g.KindOf(g.TypeOf(n.A)) == highmir.TKSlice { return anyField }
 	ty, k := g.LastStep(&n)
 	if ty == highmir.TNone { return anyField }
@@ -197,12 +200,42 @@ func (r *Relate) assign(g const *highmir.Graph, to u32, from u32) {
 	if to != 0 && from != 0 && pointer(g, to) { r.Fact(FAssign, to, from, 0) }
 }
 
-func (r *Relate) cell(k u32) u32 {
+func (r *Relate) cell(g const *highmir.Graph, k u32) u32 {
 	if r.cellObj[k] == 0 {
 		r.cellObj[k] = r.NewObject(ObjCell, k, 0)
-		r.Fact(FGStore, r.cellObj[k], 0, 0) // value 0 stands for everything that the code before left
+		if !g.Statics[k].Const {
+			// Value 0 stands for everything that the code before left; zeros are no address.
+			if !r.Start { r.Fact(FGStore, r.cellObj[k], 0, 0) }
+		} else if r.waitN < highmir.MaxStatics {
+			r.wait[r.waitN] = k // its cells come in constants
+			r.waitN++
+		}
 	}
 	return r.cellObj[k]
+}
+
+// constants gives each used constant exactly its cells: functions and addresses of variables.
+func (r *Relate) constants(g const *highmir.Graph) {
+	for i := usize(0); i < r.waitN; i++ {
+		k := r.wait[i]
+		s := g.Statics[k]
+		// In a structure of scalars each cell is a field with the name that fieldOf gives it.
+		ty := g.Unfold(s.Type)
+		flat := g.KindOf(ty) == highmir.TKStruct && g.Leaves(ty) == g.Types[ty].Len
+		ref := r.fresh
+		r.fresh++
+		if flat { r.Fact(FAlloc, ref, r.cellObj[k], 0) }
+		for j := s.First; j < s.First+s.Count; j++ {
+			q := g.Consts[j]
+			if q.Kind != highmir.CellFunc && q.Kind != highmir.CellVar { continue }
+			var o u32 = 0
+			if q.Kind == highmir.CellFunc { o = u32(q.V) + 1 } else { o = r.cell(g, u32(q.V)) }
+			r.Fact(FAlloc, r.fresh, o, 0)
+			leaf := j - s.First
+			if flat { r.Fact(FStore, ref, 65 + (g.Types[ty].Len%200)*256 + leaf%256, r.fresh) } else { r.Fact(FGStore, r.cellObj[k], r.fresh, 0) }
+			r.fresh++
+		}
+	}
 }
 
 // numbers is the object for addresses that became numbers.
@@ -240,15 +273,15 @@ func (r *Relate) extract(g const *highmir.Graph, f u32, reg u32, ifDst u32, loop
 				r.Fact(FStore, n.A, anyField, r.fresh)
 				r.fresh++
 			}
-		} else if op == highmir.NVarGet { if pointer(g, n.Dst) { r.Fact(FGLoad, n.Dst, r.cell(n.Imm), 0) } } else if op == highmir.NVarSet {
-			if pointer(g, n.A) { r.Fact(FGStore, r.cell(n.Imm), n.A, 0) }
-		} else if op == highmir.NVarAddr { r.Fact(FAlloc, n.Dst, r.cell(n.Imm), 0) } else if op == highmir.NPtrInt {
+		} else if op == highmir.NVarGet { if pointer(g, n.Dst) { r.Fact(FGLoad, n.Dst, r.cell(g, n.Imm), 0) } } else if op == highmir.NVarSet {
+			if pointer(g, n.A) { r.Fact(FGStore, r.cell(g, n.Imm), n.A, 0) }
+		} else if op == highmir.NVarAddr { r.Fact(FAlloc, n.Dst, r.cell(g, n.Imm), 0) } else if op == highmir.NPtrInt {
 			// A number is no address for the collector of Go either, but unsafe_ptr can bring it back.
 			r.Fact(FGStore, r.numbers(), n.A, 0)
 		} else if op == highmir.NIntPtr {
 			r.Fact(FGLoad, n.Dst, r.numbers(), 0)
 			r.Fact(FAlloc, n.Dst, 0, 0)
-		} else if op == highmir.NMake { for k := u32(0); k < n.ArgCount; k++ { if pointer(g, g.Args[n.ArgStart+k]) { r.assign(g, n.Dst, g.Args[n.ArgStart+k]) } } } else if op == highmir.NSlice || op == highmir.NAddr || op == highmir.NField || op == highmir.NElem || op == highmir.NWith || op == highmir.NWithElem || highmir.IsUnsafe(op) {
+		} else if op == highmir.NMake { for k := u32(0); k < n.ArgCount; k++ { if pointer(g, g.Args[n.ArgStart+k]) { r.assign(g, n.Dst, g.Args[n.ArgStart+k]) } } } else if op == highmir.NSlice || op == highmir.NAddr || op == highmir.NAs || op == highmir.NField || op == highmir.NElem || op == highmir.NWith || op == highmir.NWithElem || highmir.IsUnsafe(op) {
 			r.assign(g, n.Dst, n.A)
 			if op == highmir.NWith && pointer(g, n.B) { r.assign(g, n.Dst, n.B) }
 			if op == highmir.NWithElem && pointer(g, n.C) { r.assign(g, n.Dst, n.C) }
@@ -274,6 +307,7 @@ func (r *Relate) Extract(g const *highmir.Graph, root u32) {
 	for i := usize(0); i < highmir.MaxStatics; i++ { r.cellObj[i] = 0 }
 	r.numberObj = 0
 	r.fresh = g.ValueCount
+	r.waitN = 0
 	r.blurred = false
 	for id := u32(1); id < g.NodeCount; id++ { if highmir.IsUnsafe(g.Nodes[id].Op) && !r.Skip[g.Regions[g.Nodes[id].In].Func] { r.blurred = true } }
 	r.Fact(FAlloc, 0, 0, 0)
@@ -288,6 +322,7 @@ func (r *Relate) Extract(g const *highmir.Graph, root u32) {
 		}
 	}
 	for f := u32(0); f < g.FuncCount; f++ { if !r.Skip[f] { r.extract(g, f, g.Funcs[f].Body, 0, 0, highmir.MaxDepth) } }
+	r.constants(g)
 }
 
 // Analyze extracts and solves.
