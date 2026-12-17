@@ -145,6 +145,7 @@ type ends struct {
 type Ranges struct {
 	Ok      bool
 	Rounds  u32
+	Walked  u64 // nodes that all rounds walked, a measure of the work
 	lay     highmir.Layout
 
 	// A context is a function with its own cells. A small function gets one for each call, so one
@@ -1333,6 +1334,7 @@ func (r *Ranges) walk(g const *highmir.Graph, x const *Analysis, region u32, loo
 		n := &g.Nodes[id]
 		op := n.Op
 		r.newsN = 0
+		r.Walked++
 		if !r.ready(g, n.A) || !r.ready(g, n.B) || !r.ready(g, n.C) { return }
 		if op != highmir.NLoop { for k := u32(0); k < n.ArgCount; k++ { if !r.ready(g, g.Args[n.ArgStart+k]) { return } } } else { for k := u32(0); k < n.ArgCount; k++ { if !r.ready(g, g.Args[n.ArgStart+k]) { return } } }
 		at0 := r.state(id)
@@ -1831,9 +1833,23 @@ func (r *Ranges) order(g const *highmir.Graph, x const *Analysis) {
 }
 
 // Run finds the ranges for an execution of `root`. Without an answer Ok is false.
+// Size tells the work: contexts, those that were entered, functions in them, and cells.
+func (r const *Ranges) Size() (u32, u32, u32, u32) {
+	var entered u32 = 0
+	var seen [highmir.MaxFuncs]bool
+	var funcs u32 = 0
+	for c := u32(0); c < r.ctxN; c++ {
+		if !r.entered[c] { continue }
+		entered++
+		if !seen[r.ctxFn[c]] { seen[r.ctxFn[c]] = true; funcs++ }
+	}
+	return r.ctxN, entered, funcs, r.leafN
+}
+
 func (r *Ranges) Run(g const *highmir.Graph, x const *Analysis, root u32) {
 	r.Ok = false
 	r.Rounds = 0
+	r.Walked = 0
 	r.lay = x.Lay
 	if !x.Rel.Complete || x.Rel.CallsUnknown(root) { return }
 	r.leafN = 1
