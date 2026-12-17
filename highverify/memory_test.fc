@@ -121,7 +121,13 @@ func TestLoopWithBranches(t *testing.T) {
 	if an.Funcs[f].Mem.Status != highverify.Unknown || an.Funcs[f].Mem.Why != highverify.WhyGrowth { t.Error("it can grow without a bound") }
 }
 
+func constantTextSize(t *testing.T) {
+	_ = analyse(t, "const @names: array(2, str) = (\"a\", \"abcdefghi\")\nfunc @f() -> usize effects [Alloc, State] {\n  %s: str = var_get @names[1]\n  %n: usize = field %s, 1\n  %b: slice(u8) = new_slice %n, %n\n  %got: usize = copy %b, %s\n  ret %got\n}\n", "f", Budget)
+	if siteOf(0).Bytes != 9 { t.Error("the buffer needs the length of the second constant text") }
+}
+
 func TestCallsAndReturnedMemory(t *testing.T) {
+	constantTextSize(t)
 	// The holder has 24 bytes: a slice.
 	f := analyse(t, madeInLoop, "f", Budget)
 	m := an.Funcs[0].Mem

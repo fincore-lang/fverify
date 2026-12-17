@@ -1475,6 +1475,9 @@ func (r *Ranges) plain(g const *highmir.Graph, x const *Analysis, n const *highm
 		last := g.Nodes[g.Values[n.A].Def]
 		if last.Dst != n.A { last = highmir.Node{} }
 		r.stores(g, x, n.B, id, &last, n.A, 0)
+	} else if op == highmir.NVarGet && g.Statics[n.Imm].Const && g.KindOf(ty) == highmir.TKStr {
+		r.top(g, n.Dst)
+		r.set(r.part(n.Dst, 1), r.textLength(g, n))
 	} else if op == highmir.NVarGet && d != 0 && r.memory && r.isTable(g, n) { r.look(g, x, n, d) } else if op == highmir.NVarGet { if d != 0 { for k := u32(0); k < partsOf(g, ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.read(g, x, id, d+k, k, r.keyOf(g, ty, k, n), 0, r.objectOfVar(x, n.Imm)) } else { r.set(d+k, anyRange()) } } } } else if op == highmir.NVarSet && r.memory && r.isTable(g, n) && g.IsConst(g.Args[n.ArgStart]) { r.enter(g, x, n, id) } else if op == highmir.NVarSet { r.stores(g, x, n.A, id, n, 0, r.objectOfVar(x, n.Imm)) } else if op == highmir.NCopy {
 		v := cut(r.of(r.part(n.A, 1)), Range{Lo: 0, Hi: Infinite})
 		w := cut(r.of(r.part(n.B, 1)), Range{Lo: 0, Hi: Infinite})
@@ -1494,6 +1497,21 @@ func (r *Ranges) plain(g const *highmir.Graph, x const *Analysis, n const *highm
 			}
 		}
 	} else { r.top(g, n.Dst) }
+}
+
+// A constant text has its length in the second cell, not in zero-initialized memory.
+func (r const *Ranges) textLength(g const *highmir.Graph, n const *highmir.Node) Range {
+	s := g.Statics[n.Imm]
+	ty := s.Type
+	at := s.First
+	for k := u32(0); k < n.ArgCount; k++ {
+		ty = g.Unfold(ty)
+		i := r.of(r.part(g.Args[n.ArgStart+k], 0))
+		if i.Lo != i.Hi || i.Lo < 0 || i.Lo >= i64(g.Types[ty].Len) { return anyRange() }
+		at += g.LeafAt(ty, u32(i.Lo))
+		ty = g.PartType(ty, u32(i.Lo))
+	}
+	return just(i64(g.Consts[at+1].V))
 }
 
 // isTable: a part of a variable that is an array of numbers. Each element has its own cell.
