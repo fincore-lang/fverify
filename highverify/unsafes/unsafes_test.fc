@@ -1,0 +1,87 @@
+package unsafes_test with Globals
+
+// An object that package unsafe reaches has no pool, because nobody counts such an address. An
+// object of the same program that it does not reach still has one. The programs are translations of
+// Go code: the address of a field, the data of a slice, an address that was a number, and a field
+// with the address of another object.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
+)
+
+const fieldText = "type @node = struct(i64, ptr(@node))\nvar @main.sum: i64\nvar @main.keep: ptr(@node)\nvar @main.part: slice(i64)\n\nfunc @main.run(%0: u8) -> i64 {\n  %1: u8 = const 20\n  %2: bool = ult %1, %0\n  if %2 {\n    %3: i64 = const 0\n    ret %3\n  } else {\n    yield\n  }\n  %4: ptr(@node) = nil\n  %5: i64 = const 0\n  var_set @main.keep, %4\n  var_set @main.sum, %5\n  %6: isize = const 0\n  %7: isize = loop (%8: isize = %6) {\n    %9: isize = convert.wrap %0\n    %10: isize = const 3\n    %11: isize = add.wrap %9, %10\n    %12: bool = slt %8, %11\n    if %12 {\n      yield\n    } else {\n      break %8\n    }\n    %13: ptr(@node) = new\n    %14: i64 = convert.wrap %8\n    %15: usize = const 0\n    %16: ptr(i64) = addr %13[%15]\n    store %16, %14\n    var_set @main.keep, %13\n    %17: usize = const 0\n    %18: ptr(i64) = addr %13[%17]\n    %19: ptr() = unsafe_cast %18\n    %20: ptr(i32) = unsafe_cast %19\n    %21: i64 = var_get @main.sum\n    %22: ptr(i32) = nil\n    %23: bool = ne %20, %22\n    if %23 {\n      yield\n    } else {\n      call @go.panic_nil()\n      %24: i64 = const 0\n      ret %24\n    }\n    %25: i32 = load %20\n    %26: i64 = convert.wrap %25\n    %27: i64 = add.wrap %21, %26\n    var_set @main.sum, %27\n    %28: isize = const 1\n    %29: isize = add.wrap %8, %28\n    next %29\n  }\n  %30: i64 = var_get @main.sum\n  %31: ptr(@node) = var_get @main.keep\n  %32: ptr(@node) = nil\n  %33: bool = ne %31, %32\n  if %33 {\n    yield\n  } else {\n    call @go.panic_nil()\n    %34: i64 = const 0\n    ret %34\n  }\n  %35: usize = const 0\n  %36: ptr(i64) = addr %31[%35]\n  %37: i64 = load %36\n  %38: i64 = add.wrap %30, %37\n  %39: ptr(@node) = nil\n  %40: slice(i64) = zero\n  var_set @main.keep, %39\n  var_set @main.part, %40\n  ret %38\n}\n\nfunc @go.panic_nil() {\n  ret\n}\n"
+
+const sliceText = "type @node = struct(i64, ptr(@node))\nvar @main.sum: i64\nvar @main.keep: ptr(@node)\nvar @main.part: slice(i64)\n\nfunc @main.run(%0: u8) -> i64 {\n  %1: u8 = const 20\n  %2: bool = ult %1, %0\n  if %2 {\n    %3: i64 = const 0\n    ret %3\n  } else {\n    yield\n  }\n  %4: ptr(@node) = nil\n  %5: i64 = const 0\n  var_set @main.keep, %4\n  var_set @main.sum, %5\n  %6: isize = const 0\n  %7: isize = loop (%8: isize = %6) {\n    %9: isize = convert.wrap %0\n    %10: isize = const 3\n    %11: isize = add.wrap %9, %10\n    %12: bool = slt %8, %11\n    if %12 {\n      yield\n    } else {\n      break %8\n    }\n    %13: isize = const 4\n    %14: usize = convert.wrap %13\n    %15: slice(i64) = new_slice %14, %14\n    %16: isize = const 2\n    %17: i64 = convert.wrap %8\n    %18: usize = field %15, 1\n    %19: bool = const true\n    %20: i64 = convert.wrap %16\n    %21: i64 = convert.wrap %18\n    %22: i64 = const 0\n    %23: bool = sle %22, %20\n    %24: bool = slt %20, %21\n    %25: bool = and %23, %24\n    if %25 {\n      yield\n    } else {\n      %26: u64 = convert.wrap %21\n      call @go.panic_index_signed(%20, %26)\n      %27: i64 = const 0\n      ret %27\n    }\n    %28: usize = convert.wrap %16\n    %29: ptr(i64) = addr %15[%28]\n    store %29, %17\n    var_set @main.part, %15\n    %30: ptr(i64) = field %15, 0\n    %31: ptr() = unsafe_cast %30\n    %32: isize = const 16\n    %33: usize = convert.wrap %32\n    %34: ptr() = unsafe_add %31, %33\n    %35: ptr(i64) = unsafe_cast %34\n    %36: i64 = var_get @main.sum\n    %37: ptr(i64) = nil\n    %38: bool = ne %35, %37\n    if %38 {\n      yield\n    } else {\n      call @go.panic_nil()\n      %39: i64 = const 0\n      ret %39\n    }\n    %40: i64 = load %35\n    %41: i64 = add.wrap %36, %40\n    var_set @main.sum, %41\n    %42: isize = const 1\n    %43: isize = add.wrap %8, %42\n    next %43\n  }\n  %44: i64 = var_get @main.sum\n  %45: slice(i64) = var_get @main.part\n  %46: isize = const 2\n  %47: usize = field %45, 1\n  %48: bool = const true\n  %49: i64 = convert.wrap %46\n  %50: i64 = convert.wrap %47\n  %51: i64 = const 0\n  %52: bool = sle %51, %49\n  %53: bool = slt %49, %50\n  %54: bool = and %52, %53\n  if %54 {\n    yield\n  } else {\n    %55: u64 = convert.wrap %50\n    call @go.panic_index_signed(%49, %55)\n    %56: i64 = const 0\n    ret %56\n  }\n  %57: usize = convert.wrap %46\n  %58: ptr(i64) = addr %45[%57]\n  %59: i64 = load %58\n  %60: i64 = add.wrap %44, %59\n  %61: ptr(@node) = nil\n  %62: slice(i64) = zero\n  var_set @main.keep, %61\n  var_set @main.part, %62\n  ret %60\n}\n\nfunc @go.panic_nil() {\n  ret\n}\n\nfunc @go.panic_index_signed(%0: i64, %1: u64) {\n  ret\n}\n"
+
+const numberText = "type @node = struct(i64, ptr(@node))\nvar @main.sum: i64\nvar @main.keep: ptr(@node)\nvar @main.part: slice(i64)\n\nfunc @main.run(%0: u8) -> i64 {\n  %1: u8 = const 20\n  %2: bool = ult %1, %0\n  if %2 {\n    %3: i64 = const 0\n    ret %3\n  } else {\n    yield\n  }\n  %4: ptr(@node) = nil\n  %5: i64 = const 0\n  var_set @main.keep, %4\n  var_set @main.sum, %5\n  %6: isize = const 0\n  %7: isize = loop (%8: isize = %6) {\n    %9: isize = convert.wrap %0\n    %10: isize = const 3\n    %11: isize = add.wrap %9, %10\n    %12: bool = slt %8, %11\n    if %12 {\n      yield\n    } else {\n      break %8\n    }\n    %13: ptr(@node) = new\n    %14: i64 = convert.wrap %8\n    %15: usize = const 0\n    %16: ptr(i64) = addr %13[%15]\n    store %16, %14\n    var_set @main.keep, %13\n    %17: ptr() = unsafe_cast %13\n    %18: usize = unsafe_addr %17\n    %19: ptr() = unsafe_ptr %18\n    %20: ptr(@node) = unsafe_cast %19\n    %21: i64 = var_get @main.sum\n    %22: ptr(@node) = nil\n    %23: bool = ne %20, %22\n    if %23 {\n      yield\n    } else {\n      call @go.panic_nil()\n      %24: i64 = const 0\n      ret %24\n    }\n    %25: usize = const 0\n    %26: ptr(i64) = addr %20[%25]\n    %27: i64 = load %26\n    %28: i64 = add.wrap %21, %27\n    var_set @main.sum, %28\n    %29: isize = const 1\n    %30: isize = add.wrap %8, %29\n    next %30\n  }\n  %31: i64 = var_get @main.sum\n  %32: ptr(@node) = var_get @main.keep\n  %33: ptr(@node) = nil\n  %34: bool = ne %32, %33\n  if %34 {\n    yield\n  } else {\n    call @go.panic_nil()\n    %35: i64 = const 0\n    ret %35\n  }\n  %36: usize = const 0\n  %37: ptr(i64) = addr %32[%36]\n  %38: i64 = load %37\n  %39: i64 = add.wrap %31, %38\n  %40: ptr(@node) = nil\n  %41: slice(i64) = zero\n  var_set @main.keep, %40\n  var_set @main.part, %41\n  ret %39\n}\n\nfunc @go.panic_nil() {\n  ret\n}\n"
+
+const indirectText = "type @node = struct(i64, ptr(@node))\nvar @main.sum: i64\nvar @main.keep: ptr(@node)\nvar @main.part: slice(i64)\n\nfunc @main.run(%0: u8) -> i64 {\n  %1: u8 = const 20\n  %2: bool = ult %1, %0\n  if %2 {\n    %3: i64 = const 0\n    ret %3\n  } else {\n    yield\n  }\n  %4: ptr(@node) = nil\n  %5: i64 = const 0\n  var_set @main.keep, %4\n  var_set @main.sum, %5\n  %6: isize = const 0\n  %7: isize = loop (%8: isize = %6) {\n    %9: isize = convert.wrap %0\n    %10: isize = const 3\n    %11: isize = add.wrap %9, %10\n    %12: bool = slt %8, %11\n    if %12 {\n      yield\n    } else {\n      break %8\n    }\n    %13: ptr(@node) = new\n    %14: i64 = convert.wrap %8\n    %15: usize = const 0\n    %16: ptr(i64) = addr %13[%15]\n    store %16, %14\n    %17: ptr(@node) = new\n    %18: usize = const 1\n    %19: ptr(ptr(@node)) = addr %17[%18]\n    store %19, %13\n    var_set @main.keep, %17\n    %20: usize = const 1\n    %21: ptr(ptr(@node)) = addr %17[%20]\n    %22: ptr() = unsafe_cast %21\n    %23: ptr(ptr(@node)) = unsafe_cast %22\n    %24: ptr(ptr(@node)) = nil\n    %25: bool = ne %23, %24\n    if %25 {\n      yield\n    } else {\n      call @go.panic_nil()\n      %26: i64 = const 0\n      ret %26\n    }\n    %27: ptr(@node) = load %23\n    %28: i64 = var_get @main.sum\n    %29: ptr(@node) = nil\n    %30: bool = ne %27, %29\n    if %30 {\n      yield\n    } else {\n      call @go.panic_nil()\n      %31: i64 = const 0\n      ret %31\n    }\n    %32: usize = const 0\n    %33: ptr(i64) = addr %27[%32]\n    %34: i64 = load %33\n    %35: i64 = add.wrap %28, %34\n    var_set @main.sum, %35\n    %36: isize = const 1\n    %37: isize = add.wrap %8, %36\n    next %37\n  }\n  %38: i64 = var_get @main.sum\n  %39: ptr(@node) = var_get @main.keep\n  %40: ptr(@node) = nil\n  %41: bool = ne %39, %40\n  if %41 {\n    yield\n  } else {\n    call @go.panic_nil()\n    %42: i64 = const 0\n    ret %42\n  }\n  %43: usize = const 1\n  %44: ptr(ptr(@node)) = addr %39[%43]\n  %45: ptr(@node) = load %44\n  %46: ptr(@node) = nil\n  %47: bool = ne %45, %46\n  if %47 {\n    yield\n  } else {\n    call @go.panic_nil()\n    %48: i64 = const 0\n    ret %48\n  }\n  %49: usize = const 0\n  %50: ptr(i64) = addr %45[%49]\n  %51: i64 = load %50\n  %52: i64 = add.wrap %38, %51\n  %53: ptr(@node) = nil\n  %54: slice(i64) = zero\n  var_set @main.keep, %53\n  var_set @main.part, %54\n  ret %52\n}\n\nfunc @go.panic_nil() {\n  ret\n}\n"
+
+const apartText = "type @node = struct(i64, ptr(@node))\nvar @main.sum: i64\nvar @main.keep: ptr(@node)\nvar @main.part: slice(i64)\n\nfunc @main.run(%0: u8) -> i64 {\n  %1: u8 = const 20\n  %2: bool = ult %1, %0\n  if %2 {\n    %3: i64 = const 0\n    ret %3\n  } else {\n    yield\n  }\n  %4: ptr(@node) = nil\n  %5: i64 = const 0\n  var_set @main.keep, %4\n  var_set @main.sum, %5\n  %6: i64 = const 7\n  %7: ptr(i64) = new\n  store %7, %6\n  %8: isize = const 0\n  %9: isize = loop (%10: isize = %8) {\n    %11: isize = convert.wrap %0\n    %12: isize = const 3\n    %13: isize = add.wrap %11, %12\n    %14: bool = slt %10, %13\n    if %14 {\n      yield\n    } else {\n      break %10\n    }\n    %15: ptr(@node) = new\n    %16: i64 = convert.wrap %10\n    %17: usize = const 0\n    %18: ptr(i64) = addr %15[%17]\n    store %18, %16\n    var_set @main.keep, %15\n    %19: i64 = var_get @main.sum\n    %20: ptr(@node) = var_get @main.keep\n    %21: ptr(@node) = nil\n    %22: bool = ne %20, %21\n    if %22 {\n      yield\n    } else {\n      call @go.panic_nil()\n      %23: i64 = const 0\n      ret %23\n    }\n    %24: usize = const 0\n    %25: ptr(i64) = addr %20[%24]\n    %26: i64 = load %25\n    %27: ptr() = unsafe_cast %7\n    %28: ptr(i32) = unsafe_cast %27\n    %29: ptr(i32) = nil\n    %30: bool = ne %28, %29\n    if %30 {\n      yield\n    } else {\n      call @go.panic_nil()\n      %31: i64 = const 0\n      ret %31\n    }\n    %32: i32 = load %28\n    %33: i64 = convert.wrap %32\n    %34: i64 = add.wrap %26, %33\n    %35: i64 = add.wrap %19, %34\n    var_set @main.sum, %35\n    %36: isize = const 1\n    %37: isize = add.wrap %10, %36\n    next %37\n  }\n  %38: i64 = var_get @main.sum\n  %39: ptr(@node) = var_get @main.keep\n  %40: ptr(@node) = nil\n  %41: bool = ne %39, %40\n  if %41 {\n    yield\n  } else {\n    call @go.panic_nil()\n    %42: i64 = const 0\n    ret %42\n  }\n  %43: usize = const 0\n  %44: ptr(i64) = addr %39[%43]\n  %45: i64 = load %44\n  %46: i64 = add.wrap %38, %45\n  %47: ptr(@node) = nil\n  %48: slice(i64) = zero\n  var_set @main.keep, %47\n  var_set @main.part, %48\n  ret %46\n}\n\nfunc @go.panic_nil() {\n  ret\n}\n"
+
+var g highmir.Graph
+var pa highmir.Parser
+var an highverify.Analysis
+var pn highverify.Planner
+var plan highmir.Plan
+var m ir.Module
+var lw highmir.Lowering
+var vm eval.VM
+var it highmir.Interp
+var word highmir.Layout = highmir.Layout{Word: 64, Align: 8}
+
+// pools returns for each site whether a pool is allowed, as a bit, and runs the program with the
+// plan that uses pools wherever it can.
+func pools(t *testing.T, code string) (u32, u32) {
+	if !highmir.Parse(const []byte(code), &g, &pa) { t.Error(string(pa.Message())); return 0, 0 }
+	f, _ := g.FindFunc(const []byte("main.run"))
+	if !an.Run(&g, word, f, 2000) { t.Error("run"); return 0, 0 }
+	tg := highverify.DefaultTarget()
+	for k := usize(1); k < 9; k++ { tg.Cost[k] = 1000 }
+	tg.Cost[highmir.PlaceUnique] = 1
+	tg.Cost[highmir.PlaceRC] = 2
+	if !pn.Choose(&g, &an, f, &tg) || !pn.Write(&g, &an, &tg, &plan) { t.Error(highverify.RejectText(pn.Why)); return 0, 0 }
+	if !highmir.LowerPlanned(&g, word, &plan, &m, &lw, "unsafes") { t.Error(lw.Error); return 0, 0 }
+	for a := u64(0); a < 25; a++ {
+		args := [1]u64{a}
+		low := [1]i64{i64(a)}
+		h := it.Run(&g, word, f, args[:], 100000)
+		l := vm.Run(&m, f, low[:], 1000000)
+		if h.Status != highmir.RunOk || !l.OK || u64(l.IntVal) != h.Value { t.Error("the planned code differs from High-MIR"); return 0, 0 }
+	}
+	var may u32 = 0
+	var not u32 = 0
+	for i := usize(0); i < pn.SiteN; i++ {
+		s := &pn.Sites[i]
+		for k := u32(0); k < s.OptionN; k++ {
+			if s.Options[k].Place != highmir.PlaceRC { continue }
+			if s.Options[k].Why == highverify.RejNone { may |= u32(1) << u32(i) }
+			if s.Options[k].Why == highverify.RejUnsafe { not |= u32(1) << u32(i) }
+		}
+	}
+	return may, not
+}
+
+func TestUnsafeExcludesPools(t *testing.T) {
+	may, not := pools(t, fieldText)
+	if may != 0 || not != 1 { t.Error("the address of a field") }
+	may, not = pools(t, sliceText)
+	if may != 0 || not != 1 { t.Error("the data of a slice") }
+	may, not = pools(t, numberText)
+	if may != 0 || not != 1 { t.Error("an address that was a number") }
+	// The second object holds the first one. Only the second one is reached without a count, and then
+	// no plan puts the first one in a pool, because its holder never releases it.
+	may, not = pools(t, indirectText)
+	if (not&2) == 0 { t.Error("the holder") }
+	for i := usize(0); i < pn.SiteN; i++ { if p := pn.Sites[i].Options[pn.Sites[i].Chosen].Place; p == highmir.PlaceRC || p == highmir.PlaceUnique { t.Error("an object behind an unsafe address is in a pool") } }
+}
+
+func TestOtherObjectsKeepTheirPool(t *testing.T) {
+	may, not := pools(t, apartText)
+	if may != 2 || not != 1 { t.Error("only the object that is reached") }
+	if p := pn.Sites[1].Options[pn.Sites[1].Chosen].Place; p != highmir.PlaceRC && p != highmir.PlaceUnique { t.Error("the pool") }
+}

@@ -125,6 +125,7 @@ type Guard struct {
 type Cause struct {
 	Kind u8
 	Node u32
+	At   u32 // Node in its context, see Caller
 	If   u32 // the comparison that opens the branch of the allocation, 0 = none
 }
 
@@ -363,8 +364,18 @@ func (r *Ranges) leaf(g const *highmir.Graph, ty u32) u32 {
 	return i
 }
 
-func (r *Ranges) leaves(g const *highmir.Graph, ty u32) u32 {
+// partsOf is the number of parts that are followed. An array with too many of them counts as one
+// element that stands for all.
+func partsOf(g const *highmir.Graph, ty u32) u32 {
 	n := g.Leaves(ty)
+	if n > maxTracked && g.KindOf(ty) == highmir.TKVec { if e := g.Leaves(g.Types[ty].Elem); e <= maxTracked { return e } }
+	return n
+}
+
+func isFolded(g const *highmir.Graph, ty u32) bool { return partsOf(g, ty) != g.Leaves(ty) }
+
+func (r *Ranges) leaves(g const *highmir.Graph, ty u32) u32 {
+	n := partsOf(g, ty)
 	if n == 0 || n > maxTracked { return 0 }
 	first := r.leafN
 	for k := u32(0); k < n; k++ { _ = r.leaf(g, g.LeafType(ty, k)) }
@@ -457,19 +468,19 @@ func (r const *Ranges) part(v u32, k u32) u32 { if r.b(v) == 0 { return 0 }; ret
 
 func (r *Ranges) top(g const *highmir.Graph, v u32) {
 	if r.b(v) == 0 { return }
-	for k := u32(0); k < g.Leaves(g.TypeOf(v)); k++ { r.set(r.b(v)+k, anyRange()) }
+	for k := u32(0); k < partsOf(g, g.TypeOf(v)); k++ { r.set(r.b(v)+k, anyRange()) }
 }
 
 func (r *Ranges) copyOf(g const *highmir.Graph, v u32, from u32, at u32) {
 	if r.b(v) == 0 { return }
 	if r.b(from) == 0 { r.top(g, v); return }
-	for k := u32(0); k < g.Leaves(g.TypeOf(v)); k++ { r.follow(r.b(v)+k, r.b(from)+at+k, Range{}) }
+	for k := u32(0); k < partsOf(g, g.TypeOf(v)); k++ { r.follow(r.b(v)+k, r.b(from)+at+k, Range{}) }
 }
 
 // ready: an execution gave every operand a value.
 func (r const *Ranges) ready(g const *highmir.Graph, v u32) bool {
 	if v == 0 || r.b(v) == 0 { return true }
-	for k := u32(0); k < g.Leaves(g.TypeOf(v)); k++ { if empty(r.of(r.b(v)+k)) { return false } }
+	for k := u32(0); k < partsOf(g, g.TypeOf(v)); k++ { if empty(r.of(r.b(v)+k)) { return false } }
 	return true
 }
 
@@ -705,7 +716,7 @@ func stage(v i64, end i64) i64 {
 // give sends all parts of a value to cells.
 func (r *Ranges) give(g const *highmir.Graph, ty u32, cells u32, v u32, node u32, next bool) {
 	if cells == 0 { return }
-	for k := u32(0); k < g.Leaves(ty) && k < maxTracked; k++ {
+	for k := u32(0); k < partsOf(g, ty) && k < maxTracked; k++ {
 		t := taken{own: anyRange()}
 		if r.b(v) != 0 { t = r.alone(r.b(v) + k) }
 		r.comes(cells+k, t, node, next)
@@ -938,7 +949,7 @@ func (r const *Ranges) inCall(node u32, next bool, top u32) u64 {
 func (r *Ranges) yieldOf(g const *highmir.Graph, v u32, out *ends) {
 	out.yields = true
 	if v == 0 || r.b(v) == 0 { for k := usize(0); k < usize(maxTracked); k++ { out.v[k] = taken{own: anyRange()} }; return }
-	for k := u32(0); k < g.Leaves(g.TypeOf(v)) && k < maxTracked; k++ { out.v[k] = r.alone(r.b(v) + k) }
+	for k := u32(0); k < partsOf(g, g.TypeOf(v)) && k < maxTracked; k++ { out.v[k] = r.alone(r.b(v) + k) }
 }
 
 func (r *Ranges) number(g const *highmir.Graph, n const *highmir.Node) {
@@ -1040,12 +1051,12 @@ func (r *Ranges) slice(g const *highmir.Graph, n const *highmir.Node) {
 	if n.ArgCount == 3 { max = r.part(g.Args[n.ArgStart+2], 0) }
 	var end Range = anyRange()
 	var endLeaf u32 = 0
-	if g.KindOf(ty) == highmir.TKPtr { end = just(i64(g.Types[g.Unfold(g.Types[ty].Elem)].Len)) } else { endLeaf = r.part(n.A, g.Leaves(ty)-1); end = r.of(endLeaf) }
+	if g.KindOf(ty) == highmir.TKPtr { end = just(i64(g.Types[g.Unfold(g.Types[ty].Elem)].Len)) } else { endLeaf = r.part(n.A, partsOf(g, ty)-1); end = r.of(endLeaf) }
 	if endLeaf != 0 { r.less(max, endLeaf, false) } else if end.Hi != Infinite { r.narrow(max, Range{Lo: 0, Hi: end.Hi}) }
 	if n.ArgCount == 3 { r.less(hi, max, false) }
 	r.less(lo, hi, false)
 	if r.dead || r.b(n.Dst) == 0 { return }
-	k := g.Leaves(g.TypeOf(n.Dst))
+	k := partsOf(g, g.TypeOf(n.Dst))
 	r.minusOf(r.b(n.Dst)+1, hi, lo)
 	if k == 3 { r.minusOf(r.b(n.Dst)+2, max, lo) }
 }
@@ -1098,7 +1109,7 @@ func (r *Ranges) call(g const *highmir.Graph, x const *Analysis, n const *highmi
 	r.reach(g, n, id, c)
 	if !r.returns[c] { return false }
 	if b := r.b(n.Dst); b != 0 {
-		for k := u32(0); k < g.Leaves(g.TypeOf(n.Dst)); k++ { if r.result[c] == 0 { r.set(b+k, anyRange()) } else { r.follow(b+k, r.result[c]+k, Range{}) } }
+		for k := u32(0); k < partsOf(g, g.TypeOf(n.Dst)); k++ { if r.result[c] == 0 { r.set(b+k, anyRange()) } else { r.follow(b+k, r.result[c]+k, Range{}) } }
 	}
 	return true
 }
@@ -1137,16 +1148,16 @@ func (r *Ranges) context(g const *highmir.Graph, f u32) u32 {
 		v := r.valList[r.valFrom[f]+i]
 		b := r.leaves(g, g.TypeOf(v))
 		r.base[r.baseN+1+i] = b
-		if b != 0 { for j := u32(0); j < g.Leaves(g.TypeOf(v)); j++ { r.valueOf[b+j] = v } }
+		if b != 0 { for j := u32(0); j < partsOf(g, g.TypeOf(v)); j++ { r.valueOf[b+j] = v } }
 	}
 	r.baseN += r.valCnt[f] + 1
 	for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
 		v := g.Param(f, k)
 		b := r.baseIn(c, v)
-		if b != 0 { for j := u32(0); j < g.Leaves(g.TypeOf(v)); j++ { r.cell(b+j, cellOwn, homeProgram, 0) } } // a recursive call takes a parameter to the next one
+		if b != 0 { for j := u32(0); j < partsOf(g, g.TypeOf(v)); j++ { r.cell(b+j, cellOwn, homeProgram, 0) } } // a recursive call takes a parameter to the next one
 	}
 	r.result[c] = r.leaves(g, g.Funcs[f].Result)
-	if r.result[c] != 0 { for k := u32(0); k < g.Leaves(g.Funcs[f].Result); k++ { r.cell(r.result[c]+k, cellShared, homeProgram, 0) } }
+	if r.result[c] != 0 { for k := u32(0); k < partsOf(g, g.Funcs[f].Result); k++ { r.cell(r.result[c]+k, cellShared, homeProgram, 0) } }
 	return c
 }
 
@@ -1195,7 +1206,7 @@ func (r *Ranges) branch(g const *highmir.Graph, x const *Analysis, n const *high
 	if !b.yields { r.assume(g, n.A, true, 12) } else if !a.yields { r.assume(g, n.A, false, 12) }
 	if r.b(n.Dst) == 0 { return !r.dead }
 	first := r.b(n.Dst)
-	for k := u32(0); k < g.Leaves(g.TypeOf(n.Dst)); k++ {
+	for k := u32(0); k < partsOf(g, g.TypeOf(n.Dst)); k++ {
 		i := first + k
 		r.cond[i] = 0
 		if a.yields && b.yields { r.cond[i] = n.A; r.ifYes[i] = r.full1(a.v[k]); r.ifNo[i] = r.full1(b.v[k]) }
@@ -1228,7 +1239,7 @@ func (r *Ranges) loop(g const *highmir.Graph, x const *Analysis, n const *highmi
 		c := g.Args[n.ArgStart+n.ArgCount+k]
 		from := g.Args[n.ArgStart+k]
 		if r.b(c) == 0 { continue }
-		for j := u32(0); j < g.Leaves(g.TypeOf(c)); j++ {
+		for j := u32(0); j < partsOf(g, g.TypeOf(c)); j++ {
 			i := r.b(c) + j
 			r.cell(i, cellOwn, f, id)
 			r.own[i] = r.lim[i]
@@ -1243,7 +1254,7 @@ func (r *Ranges) loop(g const *highmir.Graph, x const *Analysis, n const *highmi
 			r.odd[i] = false
 		}
 	}
-	if b := r.b(n.Dst); b != 0 { for k := u32(0); k < g.Leaves(g.TypeOf(n.Dst)); k++ { r.cell(b+k, cellOwn, f, loop); r.own[b+k] = r.lim[b+k]; r.src[b+k] = 0 } }
+	if b := r.b(n.Dst); b != 0 { for k := u32(0); k < partsOf(g, g.TypeOf(n.Dst)); k++ { r.cell(b+k, cellOwn, f, loop); r.own[b+k] = r.lim[b+k]; r.src[b+k] = 0 } }
 	mark := r.undoN
 	var out ends
 	r.breaks[r.state(id)] = false
@@ -1303,7 +1314,7 @@ func (r *Ranges) walk(g const *highmir.Graph, x const *Analysis, region u32, loo
 		if op == highmir.NBreak {
 			r.breaks[r.state(loop)] = true
 			if d := g.Nodes[loop].Dst; d != 0 && r.b(d) != 0 {
-				for k := u32(0); k < g.Leaves(g.TypeOf(d)); k++ {
+				for k := u32(0); k < partsOf(g, g.TypeOf(d)); k++ {
 					t := taken{own: anyRange()}
 					if r.b(n.A) != 0 { t = r.alone(r.b(n.A) + k) }
 					r.comes(r.b(d)+k, t, loop, false)
@@ -1358,22 +1369,29 @@ func (r *Ranges) plain(g const *highmir.Graph, x const *Analysis, n const *highm
 		r.set(d, Range{Lo: 1 - a.Hi, Hi: 1 - a.Lo})
 	} else if op == highmir.NAdd || op == highmir.NSub || op == highmir.NMul || op == highmir.NDiv || op == highmir.NRem || op >= highmir.NBand && op <= highmir.NConv { r.number(g, n) } else if op == highmir.NRefine { r.copyOf(g, n.Dst, n.A, 0) } else if op == highmir.NField {
 		r.copyOf(g, n.Dst, n.A, g.LeafAt(g.TypeOf(n.A), n.Imm))
+	} else if op == highmir.NMake && isFolded(g, ty) {
+		if d == 0 { return }
+		for j := u32(0); j < partsOf(g, ty); j++ {
+			v := Range{Lo: 1, Hi: 0}
+			for k := u32(0); k < n.ArgCount; k++ { v = cover(v, r.of(r.part(g.Args[n.ArgStart+k], j))) }
+			r.set(d+j, v)
+		}
 	} else if op == highmir.NMake {
 		if d == 0 { return }
 		at := u32(0)
 		for k := u32(0); k < n.ArgCount; k++ {
 			v := g.Args[n.ArgStart+k]
-			m := g.Leaves(g.TypeOf(v))
+			m := partsOf(g, g.TypeOf(v))
 			for j := u32(0); j < m; j++ { if r.b(v) != 0 { r.follow(d+at+j, r.b(v)+j, Range{}) } else { r.set(d+at+j, anyRange()) } }
 			at += m
 		}
 	} else if op == highmir.NWith {
 		if d == 0 { return }
 		at := g.LeafAt(ty, n.Imm)
-		m := g.Leaves(g.TypeOf(n.B))
+		m := partsOf(g, g.TypeOf(n.B))
 		r.copyOf(g, n.Dst, n.A, 0)
 		for j := u32(0); j < m; j++ { if r.b(n.B) != 0 { r.follow(d+at+j, r.b(n.B)+j, Range{}) } else { r.set(d+at+j, anyRange()) } }
-	} else if op == highmir.NZero { if d != 0 { for k := u32(0); k < g.Leaves(ty); k++ { r.set(d+k, just(0)) } } } else if op == highmir.NElem || op == highmir.NRead {
+	} else if op == highmir.NZero { if d != 0 { for k := u32(0); k < partsOf(g, ty); k++ { r.set(d+k, just(0)) } } } else if op == highmir.NElem && d != 0 && r.b(n.A) != 0 && g.KindOf(g.TypeOf(n.A)) == highmir.TKVec { r.element(g, n) } else if op == highmir.NWithElem { r.replace(g, n) } else if op == highmir.NElem || op == highmir.NRead {
 		// The length of a text is a part of it, the length of an array is in its type.
 		if g.KindOf(g.TypeOf(n.A)) == highmir.TKStr { r.less(r.part(n.B, 0), r.part(n.A, 1), true); r.index(g, n.B, anyRange()) } else { r.index(g, n.B, just(i64(g.Types[g.TypeOf(n.A)].Len))) }
 		r.top(g, n.Dst)
@@ -1414,12 +1432,12 @@ func (r *Ranges) plain(g const *highmir.Graph, x const *Analysis, n const *highm
 		if d == 0 { return }
 		last := g.Nodes[g.Values[n.A].Def]
 		if last.Dst != n.A { last = highmir.Node{} }
-		for k := u32(0); k < g.Leaves(ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.read(g, x, id, d+k, k, r.keyOf(g, ty, k, &last), n.A, 0) } else { r.set(d+k, anyRange()) } }
+		for k := u32(0); k < partsOf(g, ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.read(g, x, id, d+k, k, r.keyOf(g, ty, k, &last), n.A, 0) } else { r.set(d+k, anyRange()) } }
 	} else if op == highmir.NStore {
 		last := g.Nodes[g.Values[n.A].Def]
 		if last.Dst != n.A { last = highmir.Node{} }
 		r.stores(g, x, n.B, id, &last, n.A, 0)
-	} else if op == highmir.NVarGet && d != 0 && r.memory && r.isTable(g, n) { r.look(g, x, n, d) } else if op == highmir.NVarGet { if d != 0 { for k := u32(0); k < g.Leaves(ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.read(g, x, id, d+k, k, r.keyOf(g, ty, k, n), 0, r.objectOfVar(x, n.Imm)) } else { r.set(d+k, anyRange()) } } } } else if op == highmir.NVarSet && r.memory && r.isTable(g, n) && g.IsConst(g.Args[n.ArgStart]) { r.enter(g, x, n, id) } else if op == highmir.NVarSet { r.stores(g, x, n.A, id, n, 0, r.objectOfVar(x, n.Imm)) } else if op == highmir.NCopy {
+	} else if op == highmir.NVarGet && d != 0 && r.memory && r.isTable(g, n) { r.look(g, x, n, d) } else if op == highmir.NVarGet { if d != 0 { for k := u32(0); k < partsOf(g, ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.read(g, x, id, d+k, k, r.keyOf(g, ty, k, n), 0, r.objectOfVar(x, n.Imm)) } else { r.set(d+k, anyRange()) } } } } else if op == highmir.NVarSet && r.memory && r.isTable(g, n) && g.IsConst(g.Args[n.ArgStart]) { r.enter(g, x, n, id) } else if op == highmir.NVarSet { r.stores(g, x, n.A, id, n, 0, r.objectOfVar(x, n.Imm)) } else if op == highmir.NCopy {
 		v := cut(r.of(r.part(n.A, 1)), Range{Lo: 0, Hi: Infinite})
 		w := cut(r.of(r.part(n.B, 1)), Range{Lo: 0, Hi: Infinite})
 		if w.Lo < v.Lo { v.Lo = w.Lo }
@@ -1444,6 +1462,43 @@ func (r *Ranges) plain(g const *highmir.Graph, x const *Analysis, n const *highm
 func (r const *Ranges) isTable(g const *highmir.Graph, n const *highmir.Node) bool {
 	t := g.Types[g.Unfold(g.Statics[n.Imm].Type)]
 	return n.ArgCount == 1 && (t.Kind == highmir.TKArray || t.Kind == highmir.TKVec) && t.Len <= maxTable && highmir.IsInt(g.Erase(g.Unfold(t.Elem)))
+}
+
+// element reads a part of an array value: one of the elements that the number allows.
+func (r *Ranges) element(g const *highmir.Graph, n const *highmir.Node) {
+	t := g.Types[g.TypeOf(n.A)]
+	d := r.b(n.Dst)
+	a := r.b(n.A)
+	m := partsOf(g, g.TypeOf(n.Dst))
+	r.index(g, n.B, just(i64(t.Len)))
+	if r.dead { return }
+	if isFolded(g, g.TypeOf(n.A)) { for j := u32(0); j < m; j++ { r.set(d+j, r.of(a+j)) }; return }
+	at := r.of(r.part(n.B, 0))
+	if at.Lo == at.Hi && at.Lo >= 0 && at.Lo < i64(t.Len) { for j := u32(0); j < m; j++ { r.follow(d+j, a+u32(at.Lo)*m+j, Range{}) }; return }
+	for j := u32(0); j < m; j++ {
+		v := Range{Lo: 1, Hi: 0}
+		for k := u32(0); k < t.Len; k++ { if i64(k) >= at.Lo && i64(k) <= at.Hi { v = cover(v, r.of(a+k*m+j)) } }
+		r.set(d+j, v)
+	}
+}
+
+// replace is an array value with one new element.
+func (r *Ranges) replace(g const *highmir.Graph, n const *highmir.Node) {
+	ty := g.TypeOf(n.Dst)
+	d := r.b(n.Dst)
+	a := r.b(n.A)
+	t := g.Types[ty]
+	r.index(g, n.B, just(i64(t.Len)))
+	if r.dead || d == 0 { return }
+	if a == 0 { r.top(g, n.Dst); return }
+	m := partsOf(g, t.Elem)
+	at := r.of(r.part(n.B, 0))
+	for i := u32(0); i < partsOf(g, ty); i++ {
+		if m == 0 { return }
+		k := i64(i / m)
+		new := r.of(r.part(n.C, i%m))
+		if isFolded(g, ty) { r.set(d+i, cover(r.of(a+i), new)) } else if k < at.Lo || k > at.Hi { r.follow(d+i, a+i, Range{}) } else if at.Lo == at.Hi { r.set(d+i, new) } else { r.set(d+i, cover(r.of(a+i), new)) }
+	}
 }
 
 // enter writes an element with a known number.
@@ -1474,7 +1529,7 @@ func (r *Ranges) look(g const *highmir.Graph, x const *Analysis, n const *highmi
 func (r *Ranges) stores(g const *highmir.Graph, x const *Analysis, v u32, id u32, last const *highmir.Node, p u32, obj u32) {
 	ty := g.TypeOf(v)
 	if r.b(v) == 0 { for k := u32(0); k < 3; k++ { r.write(g, x, id, keyAny+k, p, obj, taken{own: anyRange()}) }; return }
-	for k := u32(0); k < g.Leaves(ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.write(g, x, id, r.keyOf(g, ty, k, last), p, obj, r.alone(r.b(v)+k)) } }
+	for k := u32(0); k < partsOf(g, ty); k++ { if isNumber(g, g.LeafType(ty, k)) { r.write(g, x, id, r.keyOf(g, ty, k, last), p, obj, r.alone(r.b(v)+k)) } }
 }
 
 func isNumber(g const *highmir.Graph, ty u32) bool { ty = g.Erase(g.Unfold(ty)); return highmir.IsInt(ty) || ty == highmir.TBool }
@@ -1793,7 +1848,7 @@ func (r *Ranges) Run(g const *highmir.Graph, x const *Analysis, root u32) {
 		v := g.Param(root, k)
 		b := r.baseIn(0, v)
 		if b == 0 { continue }
-		for i := b; i < b+g.Leaves(g.TypeOf(v)); i++ { r.cells[i] = r.lim[i]; if r.rootFrom == 0 { r.rootFrom = i }; r.rootTo = i + 1 }
+		for i := b; i < b+partsOf(g, g.TypeOf(v)); i++ { r.cells[i] = r.lim[i]; if r.rootFrom == 0 { r.rootFrom = i }; r.rootTo = i + 1 }
 	}
 	r.entered[0] = true
 	for pass := u32(0); pass <= maxPasses; pass++ {
@@ -1883,7 +1938,7 @@ func (r *Ranges) round(g const *highmir.Graph, x const *Analysis, root u32) bool
 		for k := u32(0); k < g.Funcs[f].ParamCount; k++ {
 			v := g.Param(f, k)
 			b := r.b(v)
-			if b != 0 { for j := u32(0); j < g.Leaves(g.TypeOf(v)); j++ { r.own[b+j] = r.lim[b+j] } }
+			if b != 0 { for j := u32(0); j < partsOf(g, g.TypeOf(v)); j++ { r.own[b+j] = r.lim[b+j] } }
 		}
 		var out ends
 		r.walk(g, x, g.Funcs[f].Body, 0, depthLimit, &out)
@@ -1923,7 +1978,7 @@ func (r const *Ranges) Why(g const *highmir.Graph, id u32) Cause {
 	leaf := r.source[id]
 	if !r.Ok || leaf == 0 { return out }
 	t := r.alone(leaf)
-	if t.org == 0 { out.Kind = CauseValue; out.Node = r.firstOf(g, leaf); return out }
+	if t.org == 0 { out.Kind = CauseValue; out.Node = r.firstOf(g, leaf); out.At = r.StateOf(id); return out }
 	c := t.org
 	for step := u32(0); step < 200; step++ {
 		var outside u32 = 0
@@ -1931,7 +1986,7 @@ func (r const *Ranges) Why(g const *highmir.Graph, id u32) Cause {
 		for s := usize(0); s < maxInputs && e != 0; s++ {
 			q := &r.inputs[e-1]
 			e = r.link[e-1]
-			if q.org == 0 { if q.own.Hi > narrowTop { out.Kind = CauseValue; out.Node = r.nodeOf[q.node]; return out }; continue }
+			if q.org == 0 { if q.own.Hi > narrowTop { out.Kind = CauseValue; out.Node = r.nodeOf[q.node]; out.At = q.node; return out }; continue }
 			if r.cells[q.org].Hi <= narrowTop || q.own.Hi <= narrowTop { continue }
 			if r.group[q.org] != r.group[c] { outside = q.org; continue }
 		}
@@ -1943,13 +1998,13 @@ func (r const *Ranges) Why(g const *highmir.Graph, id u32) Cause {
 			for s := usize(0); s < maxInputs && e != 0; s++ {
 				q := &r.inputs[e-1]
 				e = r.link[e-1]
-				if q.org == 0 { if q.own.Hi > narrowTop && out.Kind == CauseNone { out.Kind = CauseValue; out.Node = r.nodeOf[q.node] }; continue }
+				if q.org == 0 { if q.own.Hi > narrowTop && out.Kind == CauseNone { out.Kind = CauseValue; out.Node = r.nodeOf[q.node]; out.At = q.node }; continue }
 				if r.group[q.org] != r.group[c] { if r.cells[q.org].Hi > narrowTop && q.own.Hi > narrowTop { outside = q.org }; continue }
 				if q.dhi <= 0 || q.node == 0 { continue }
 				l := r.loopOf[q.node]
-				if q.next { if r.backs[l] == Endless { out.Kind = CauseLoop; out.Node = r.nodeOf[l]; return out } }
-				for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { out.Kind = CauseLoop; out.Node = r.nodeOf[l]; return out }; l = r.loopOf[l] }
-				if r.runs[r.ctxOf[q.node]] == Endless { out.Kind = CauseCalls; out.Node = r.nodeOf[q.node] } else if out.Kind == CauseNone { out.Kind = CauseValue; out.Node = r.nodeOf[q.node] }
+				if q.next { if r.backs[l] == Endless { out.Kind = CauseLoop; out.Node = r.nodeOf[l]; out.At = l; return out } }
+				for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { out.Kind = CauseLoop; out.Node = r.nodeOf[l]; out.At = l; return out }; l = r.loopOf[l] }
+				if r.runs[r.ctxOf[q.node]] == Endless { out.Kind = CauseCalls; out.Node = r.nodeOf[q.node]; out.At = q.node } else if out.Kind == CauseNone { out.Kind = CauseValue; out.Node = r.nodeOf[q.node]; out.At = q.node }
 			}
 		}
 		if out.Kind != CauseNone || outside == 0 { return out }
@@ -1965,7 +2020,7 @@ func (r const *Ranges) WhyOften(g const *highmir.Graph, id u32) Cause {
 	for at := u32(1); at < r.nodeN; at++ {
 		if r.nodeOf[at] != id || !r.ran[at] { continue }
 		l := r.loopOf[at]
-		for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { return Cause{Kind: CauseLoop, Node: r.nodeOf[l]} }; l = r.loopOf[l] }
+		for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { return Cause{Kind: CauseLoop, Node: r.nodeOf[l], At: l} }; l = r.loopOf[l] }
 		c := r.ctxOf[at]
 		// Up to the call that repeats.
 		for step := u32(0); step < 64 && r.runs[c] == Endless && out.Kind == CauseNone; step++ {
@@ -1974,8 +2029,8 @@ func (r const *Ranges) WhyOften(g const *highmir.Graph, id u32) Cause {
 				e := &r.calls[i]
 				if e.to != c { continue }
 				l = r.loopOf[e.node]
-				for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { return Cause{Kind: CauseLoop, Node: r.nodeOf[l]} }; l = r.loopOf[l] }
-				if r.again[r.ctxFn[c]] { out = Cause{Kind: CauseCalls, Node: r.nodeOf[e.node]} }
+				for k := u32(0); k < depthLimit && l != 0; k++ { if r.backs[l] == Endless { return Cause{Kind: CauseLoop, Node: r.nodeOf[l], At: l} }; l = r.loopOf[l] }
+				if r.again[r.ctxFn[c]] { out = Cause{Kind: CauseCalls, Node: r.nodeOf[e.node], At: e.node} }
 				if r.runs[e.from] == Endless { next = e.from }
 			}
 			if next == c { break }
@@ -1990,6 +2045,21 @@ func (r const *Ranges) firstOf(g const *highmir.Graph, leaf u32) u32 {
 	for step := u8(0); step < 255 && r.src[leaf] != 0; step++ { leaf = r.src[leaf] }
 	return g.Values[r.valueOf[leaf]].Def
 }
+
+// StateOf finds an execution of a node, as a number for Caller.
+func (r const *Ranges) StateOf(node u32) u32 {
+	for at := u32(1); at < r.nodeN; at++ { if r.nodeOf[at] == node && r.ran[at] { return at } }
+	return 0
+}
+
+// Caller is the call that leads to the function of `at`, and NodeOf is its node. 0 = the root.
+func (r const *Ranges) Caller(at u32) u32 {
+	if at == 0 || at >= r.nodeN { return 0 }
+	for i := usize(0); i < r.callN; i++ { if e := &r.calls[i]; e.to == r.ctxOf[at] && e.from != e.to { return e.node } }
+	return 0
+}
+
+func (r const *Ranges) NodeOf(at u32) u32 { return r.nodeOf[at] }
 
 // LimitOf gives the numbers of the comparison of an `if`.
 func (r const *Ranges) LimitOf(node u32) Guard { return r.limit[node] }
@@ -2022,11 +2092,11 @@ func (r const *Ranges) Show(g const *highmir.Graph, out []byte) usize {
 		for k := u32(0); k < g.Funcs[f].ParamCount && k < 8; k++ {
 			v := g.Param(f, k)
 			b := r.baseIn(c, v)
-			if b != 0 { for j := u32(0); j < g.Leaves(g.TypeOf(v)) && j < 4; j++ { sayRange(out, &n, r.cells[b+j]) } }
+			if b != 0 { for j := u32(0); j < partsOf(g, g.TypeOf(v)) && j < 4; j++ { sayRange(out, &n, r.cells[b+j]) } }
 			ir.BufAppendStr(out, &n, ";")
 		}
 		ir.BufAppendStr(out, &n, " ->")
-		if r.result[c] != 0 { for j := u32(0); j < g.Leaves(g.Funcs[f].Result) && j < 4; j++ { sayRange(out, &n, r.cells[r.result[c]+j]) } }
+		if r.result[c] != 0 { for j := u32(0); j < partsOf(g, g.Funcs[f].Result) && j < 4; j++ { sayRange(out, &n, r.cells[r.result[c]+j]) } }
 		ir.BufAppendStr(out, &n, "\n")
 	}
 	return n
@@ -2049,7 +2119,7 @@ func (r const *Ranges) ShowOne(g const *highmir.Graph, c u32, out []byte) usize 
 		if n+2000 > len(out) { return n }
 		ir.BufAppendStr(out, &n, " %")
 		ir.BufAppendU64(out, &n, u64(g.Values[v].Local))
-		for j := u32(0); j < g.Leaves(g.TypeOf(v)) && j < 8; j++ {
+		for j := u32(0); j < partsOf(g, g.TypeOf(v)) && j < 8; j++ {
 			sayRange(out, &n, r.of(b+j))
 			if r.kind[b+j] != cellNo { ir.BufAppendStr(out, &n, "*") }
 		}

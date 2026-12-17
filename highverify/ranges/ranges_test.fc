@@ -100,7 +100,7 @@ func test(r u32) u32 {
 func statements(r u32, f u32, n u32, loops u32, depth u32) decreases(depth) {
 	if depth == 0 { return }
 	for k := u32(0); k < n; k++ {
-		op := roll(28)
+		op := roll(30)
 		if op == 0 { haveNum(g.ConstInt(r, I, u64(roll(20)))) } else if op < 4 {
 			ops := [3]u8{highmir.NAdd, highmir.NSub, highmir.NAdd}
 			haveNum(g.Arith(r, ops[roll(3)], highmir.ModeWrap, num(), num()))
@@ -138,6 +138,21 @@ func statements(r u32, f u32, n u32, loops u32, depth u32) decreases(depth) {
 			if how == 0 { g.Store(r, fieldAddr(r, p, 1), num()) } else if how == 1 { g.Store(r, fieldAddr(r, p, 0), list()) } else {
 				at := fieldAddr(r, p, 0)
 				g.Store(r, at, push(r, g.Load(r, at), num()))
+			}
+		} else if op >= 28 {
+			// Array values, small and large, of numbers and of slices
+			size := 2 + roll(3)
+			if roll(3) == 0 { size = 34 }
+			slices := roll(2) == 0
+			ty := I
+			if slices { ty = listTy }
+			var parts [34]u32
+			for q := u32(0); q < size; q++ { if slices { parts[q] = list() } else { parts[q] = num() } }
+			v := g.Make(r, g.Vec(size, ty), parts[:usize(size)])
+			for q := u32(0); q < 1+roll(3); q++ {
+				i := g.Convert(r, highmir.ModeWrap, num(), U)
+				if roll(2) == 0 { i = usize0(r, u64(roll(size))) } else { i = g.Rem(r, i, usize0(r, u64(size))) }
+				if roll(3) == 0 { w := num(); if slices { w = list() }; v = g.WithElem(r, v, i, w) } else if slices { haveList(g.Elem(r, v, i)) } else { haveNum(g.Elem(r, v, i)) }
 			}
 		} else if op >= 26 {
 			// A recursive call with less fuel, or with more up to a limit

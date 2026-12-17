@@ -504,6 +504,7 @@ func (x *Analysis) Run(g const *highmir.Graph, lay highmir.Layout, root u32, bud
 		x.Funcs[f] = FuncInfo{InScope: f == root || x.Rel.MayCall(root, f), Status: Proven, Depth: 1}
 		x.mem.done[f] = false
 	}
+	x.addresses(g)
 	x.allocating(g)
 	x.contracts(g)
 	// For memory alone the ranges often have every bound, and they are faster than the solver.

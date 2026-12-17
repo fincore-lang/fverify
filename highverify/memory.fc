@@ -31,6 +31,7 @@ const (
 	maxItems    usize = 2048 // allocations and calls of one function
 	maxPointers usize = 8192
 	setWords    usize = MaxObjects / 64
+	maxSets     usize = 65536
 	maxClauses  usize = 8192
 	maxStored   usize = 32768
 
@@ -123,6 +124,12 @@ type memWork struct {
 	stamp    [highmir.MaxValues]u32
 	stampNow u32
 	sumOf    [highmir.MaxValues]u32 // addresses of the live values of a class
+	ptrList  [maxSets]u32 // the values with addresses, by function
+	ptrFrom  [highmir.MaxFuncs]u32
+	ptrCnt   [highmir.MaxFuncs]u32
+	ptrN     u32
+	setOf    [highmir.MaxValues]u32 // in sets, 0 = none
+	sets     [maxSets]objSet
 	vals     [maxPointers]u32
 	pts      [maxPointers]objSet
 	valCnt   usize
@@ -237,17 +244,48 @@ func (x *Analysis) layout(g const *highmir.Graph, f u32) {
 		w.use(n.C, id)
 		for k := u32(0); k < n.ArgCount; k++ { w.use(g.Args[n.ArgStart+k], id) }
 	}
-	for v := u32(1); v < g.ValueCount; v++ {
-		if g.Values[v].Func != f || !g.HasPointer(g.TypeOf(v)) { continue }
+	if w.ptrN == 0 { w.full = true; return }
+	for k := u32(0); k < w.ptrCnt[f]; k++ {
+		v := w.ptrList[w.ptrFrom[f]+k]
 		if w.valCnt >= maxPointers { w.full = true; return }
 		w.vals[w.valCnt] = v
 		w.stamp[v] = 0
-		var s objSet
-		for o := u32(1); o < x.Rel.ObjCount; o++ { if x.Rel.PointsTo(v, o) { s.add(o) } }
-		w.pts[w.valCnt] = s
+		w.pts[w.valCnt] = w.sets[w.setOf[v]]
 		w.valCnt++
 	}
 	w.stampNow = 0
+}
+
+// addresses collects the objects of every value once. Object 0 is in no set.
+func (x *Analysis) addresses(g const *highmir.Graph) {
+	w := &x.mem
+	w.ptrN = 0
+	for f := u32(0); f < g.FuncCount; f++ { w.ptrCnt[f] = 0 }
+	n := u32(1)
+	for v := u32(0); v < g.ValueCount; v++ {
+		w.setOf[v] = 0
+		if v == 0 || !g.HasPointer(g.TypeOf(v)) { continue }
+		if usize(n) >= maxSets { return }
+		w.setOf[v] = n
+		w.sets[n] = objSet{}
+		n++
+		w.ptrCnt[g.Values[v].Func]++
+	}
+	var at u32 = 0
+	for f := u32(0); f < g.FuncCount; f++ { w.ptrFrom[f] = at; at += w.ptrCnt[f]; w.ptrCnt[f] = 0 }
+	for v := u32(1); v < g.ValueCount; v++ {
+		if w.setOf[v] == 0 { continue }
+		f := g.Values[v].Func
+		w.ptrList[w.ptrFrom[f]+w.ptrCnt[f]] = v
+		w.ptrCnt[f]++
+	}
+	for i := u32(0); i < x.Rel.In.Rel.Tuples(); i++ {
+		rel, _, _ := x.Rel.In.Rel.Step(i, 0)
+		if rel != RPointsTo { continue }
+		v := x.Rel.In.Rel.Column(i, 0)
+		if o := x.Rel.In.Rel.Column(i, 1); v < g.ValueCount && w.setOf[v] != 0 && o != 0 && usize(o) < MaxObjects { w.sets[w.setOf[v]].add(o) }
+	}
+	w.ptrN = n
 }
 
 func (x const *Analysis) inTree(h u32, f u32) bool { return h == f || x.Rel.MayCall(h, f) }
